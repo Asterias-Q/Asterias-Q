@@ -5,6 +5,7 @@ pub mod conservation;
 pub mod membership;
 pub mod nullifier;
 pub mod ownership;
+pub mod spend;
 
 pub use config::AsteriasConfig;
 /// Convenience alias for a Plonky3 proof over the Asterias-Q STARK config.
