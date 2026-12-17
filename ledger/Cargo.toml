@@ -1,0 +1,13 @@
+[package]
+name    = "asterias-ledger"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+asterias-crypto = { workspace = true }
+thiserror       = { workspace = true }
+serde           = { workspace = true }
+# Poseidon2 for the in-circuit-compatible Merkle tree combine function
+p3-baby-bear    = { workspace = true }
+p3-symmetric    = { workspace = true }
+p3-field        = { workspace = true }

@@ -1,0 +1,234 @@
+// AsteriasNode: shared mutable state for the long-running node process.
+//
+// All async tasks (P2P, RPC, miner) share a single Arc<Mutex<AsteriasNode>>.
+// The lock should be held briefly: grab state, compute, release, then do I/O.
+
+use std::path::PathBuf;
+
+use asterias_consensus::{
+    block::{Block, tx_hash},
+    block_builder,
+    chain::{Chain, ChainError},
+    mempool::{Mempool, MempoolError},
+};
+use asterias_ledger::transaction::Transaction;
+use asterias_network::message::Message;
+
+use crate::persist;
+
+/// Maximum blocks returned per GetBlocks response.
+/// Sized so a batch of mostly-coinbase blocks stays well under the 4 MiB
+/// transport frame limit.  Proof-heavy blocks are rare on the devnet.
+pub const SYNC_BATCH_SIZE: usize = 50;
+
+/// Routing tag returned by handle_p2p.
+pub enum Outbound {
+    /// Send only back to the peer who sent the inbound message.
+    Reply(Message),
+    /// Broadcast to all currently connected peers.
+    Broadcast(Message),
+}
+
+pub struct AsteriasNode {
+    pub chain:    Chain,
+    pub mempool:  Mempool,
+    pub data_dir: PathBuf,
+}
+
+impl AsteriasNode {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            chain:   Chain::new(),
+            mempool: Mempool::new(),
+            data_dir,
+        }
+    }
+
+    pub fn with_chain(chain: Chain, data_dir: PathBuf) -> Self {
+        Self { chain, mempool: Mempool::new(), data_dir }
+    }
+
+    /// Insert a transaction into the mempool.  Returns the tx hash on success.
+    pub fn submit_tx(&mut self, tx: Transaction) -> Result<[u8; 32], MempoolError> {
+        let hash = tx_hash(&tx);
+        self.mempool.insert(tx, &self.chain)?;
+        Ok(hash)
+    }
+
+    /// Mine a block from the current mempool and apply it to the chain.
+    ///
+    /// Returns `None` only if `apply_block` fails (should not happen on a
+    /// correctly built block).  Always mines, even if the mempool is empty
+    /// (coinbase-only blocks advance the chain height).
+    pub fn build_and_mine(&mut self, max_txs: usize) -> Option<Block> {
+        let txs   = self.mempool.select(max_txs);
+        let block = block_builder::build_block(&self.chain, txs, 0);
+        self.chain.apply_block(block.clone()).ok()?;
+        self.mempool.remove_confirmed(&block);
+        Some(block)
+    }
+
+    /// Save a block to disk, logging a warning on failure.
+    fn persist_block(&self, block: &Block) {
+        if let Err(e) = persist::save_block(&self.data_dir, block) {
+            tracing::warn!("failed to persist block {}: {e}", block.header.height);
+        }
+    }
+
+    /// Save a snapshot if we just crossed a snapshot interval boundary.
+    fn maybe_save_snapshot(&self) {
+        let h = self.chain.height();
+        if h % persist::SNAPSHOT_INTERVAL == 0 {
+            let snap = self.chain.snapshot();
+            if let Err(e) = persist::save_snapshot(&self.data_dir, &snap) {
+                tracing::warn!("failed to save snapshot at {h}: {e}");
+            } else {
+                tracing::info!("snapshot saved at height {h}");
+            }
+        }
+    }
+
+    /// Handle one inbound P2P message.  Returns messages to route outbound.
+    pub fn handle_p2p(&mut self, msg: Message) -> Vec<Outbound> {
+        match msg {
+            // ── Handshake ────────────────────────────────────────────────────
+            // If the peer is ahead of us, kick off a chain sync.
+            Message::StatusUpdate { height, .. } => {
+                if height > self.chain.height() {
+                    vec![Outbound::Reply(Message::GetBlocks {
+                        from_height: self.chain.height(),
+                    })]
+                } else {
+                    vec![]
+                }
+            }
+
+            // ── Block gossip ─────────────────────────────────────────────────
+            Message::BlockAnnounce { height, hash } => {
+                if height > self.chain.height() {
+                    vec![Outbound::Reply(Message::BlockRequest { hash })]
+                } else {
+                    vec![]
+                }
+            }
+
+            Message::BlockRequest { hash } => {
+                let block = self
+                    .chain
+                    .blocks()
+                    .iter()
+                    .find(|b| b.hash() == hash)
+                    .cloned();
+                vec![Outbound::Reply(Message::BlockResponse { block })]
+            }
+
+            Message::BlockResponse { block: Some(block) } => {
+                let height = block.header.height;
+                let hash   = block.hash();
+                match self.chain.apply_block(block.clone()) {
+                    Ok(()) => {
+                        self.mempool.remove_confirmed(&block);
+                        self.persist_block(&block);
+                        self.maybe_save_snapshot();
+                        vec![Outbound::Broadcast(Message::BlockAnnounce { height, hash })]
+                    }
+                    Err(ChainError::WrongHeight { .. }) => vec![],
+                    Err(_) => vec![],
+                }
+            }
+
+            Message::BlockResponse { block: None } => vec![],
+
+            // ── Chain sync ───────────────────────────────────────────────────
+            // Fresh nodes send GetSnapshot first; the peer replies with the
+            // current UTXO snapshot so the node can skip full block replay.
+            Message::GetSnapshot => {
+                let snap = self.chain.snapshot();
+                vec![Outbound::Reply(Message::SnapshotResponse { snapshot: snap })]
+            }
+
+            // Apply the snapshot from the seed, persist it so the node can
+            // restart without re-syncing, then request any blocks since it.
+            Message::SnapshotResponse { snapshot } => {
+                let snap_height = snapshot.height;
+                tracing::info!("P2P sync: received snapshot at height {snap_height}");
+                if let Err(e) = persist::save_snapshot(&self.data_dir, &snapshot) {
+                    tracing::warn!("failed to persist received snapshot: {e}");
+                }
+                let mut new_chain = asterias_consensus::chain::Chain::from_snapshot(snapshot);
+                new_chain.set_verifier(asterias_wallet::chain_verifier::WalletVerifier);
+                self.chain = new_chain;
+                vec![Outbound::Reply(Message::GetBlocks {
+                    from_height: snap_height,
+                })]
+            }
+
+            // Serve up to SYNC_BATCH_SIZE consecutive blocks starting after
+            // `from_height`.  Empty response means the requester is at our tip.
+            Message::GetBlocks { from_height } => {
+                let tip = self.chain.height();
+                let end = tip.min(from_height + SYNC_BATCH_SIZE as u64);
+                let mut blocks = Vec::new();
+                for h in (from_height + 1)..=end {
+                    if let Some(b) = self.chain.get_block(h) {
+                        blocks.push(b.clone());
+                    }
+                }
+                vec![Outbound::Reply(Message::BlocksBatch { blocks })]
+            }
+
+            // Apply a batch of blocks received during initial sync, persisting
+            // each one so the node can restart without re-syncing from scratch.
+            // If the batch was full, request the next chunk.
+            // If partial (or empty), we have caught up — announce our tip.
+            Message::BlocksBatch { blocks } => {
+                let batch_full = blocks.len() == SYNC_BATCH_SIZE;
+                for block in blocks {
+                    let height = block.header.height;
+                    match self.chain.apply_block(block.clone()) {
+                        Ok(()) => {
+                            self.mempool.remove_confirmed(&block);
+                            self.persist_block(&block);
+                        }
+                        Err(ChainError::WrongHeight { .. }) => {
+                            // Already have this block; skip (can happen on reconnect).
+                        }
+                        Err(e) => {
+                            tracing::warn!("P2P sync: rejected block {height}: {e}");
+                            return vec![];
+                        }
+                    }
+                }
+                self.maybe_save_snapshot();
+                if batch_full {
+                    vec![Outbound::Reply(Message::GetBlocks {
+                        from_height: self.chain.height(),
+                    })]
+                } else {
+                    let h = self.chain.height();
+                    tracing::info!("P2P sync: caught up to height {h}");
+                    vec![Outbound::Broadcast(Message::BlockAnnounce {
+                        height: h,
+                        hash:   self.chain.tip_hash(),
+                    })]
+                }
+            }
+
+            // ── Transaction gossip ───────────────────────────────────────────
+            Message::TxAnnounce { tx_hash: h } => {
+                vec![Outbound::Reply(Message::TxRequest { tx_hash: h })]
+            }
+
+            Message::TxRequest { .. } => {
+                vec![Outbound::Reply(Message::TxResponse { tx: None })]
+            }
+
+            Message::TxResponse { tx: Some(tx) } => {
+                let _ = self.submit_tx(tx);
+                vec![]
+            }
+
+            Message::TxResponse { tx: None } => vec![],
+        }
+    }
+}

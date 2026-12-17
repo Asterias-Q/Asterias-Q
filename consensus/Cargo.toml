@@ -1,0 +1,12 @@
+[package]
+name    = "asterias-consensus"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+asterias-crypto = { workspace = true }
+asterias-ledger = { workspace = true }
+thiserror       = { workspace = true }
+sha3            = { workspace = true }
+serde           = { workspace = true }
+postcard        = { workspace = true }

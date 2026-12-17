@@ -1,0 +1,19 @@
+[package]
+name    = "asterias-benchmarks"
+version.workspace = true
+edition.workspace = true
+
+[[bench]]
+name    = "crypto"
+harness = false
+
+[[bench]]
+name    = "proofs"
+harness = false
+
+[dev-dependencies]
+criterion        = { workspace = true }
+asterias-crypto  = { workspace = true }
+asterias-ledger  = { workspace = true }
+asterias-proofs  = { workspace = true }
+asterias-wallet  = { workspace = true }

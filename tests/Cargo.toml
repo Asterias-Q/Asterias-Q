@@ -1,0 +1,14 @@
+[package]
+name    = "asterias-tests"
+version.workspace = true
+edition.workspace = true
+
+[dev-dependencies]
+asterias-crypto    = { workspace = true }
+asterias-ledger    = { workspace = true }
+asterias-wallet    = { workspace = true }
+asterias-proofs    = { workspace = true }
+asterias-consensus = { workspace = true }
+asterias-network   = { workspace = true }
+hex                = { workspace = true }
+proptest           = { workspace = true }

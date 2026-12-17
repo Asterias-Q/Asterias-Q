@@ -1,0 +1,26 @@
+[package]
+name    = "asterias-node"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "asterias-node"
+path = "src/main.rs"
+
+[dependencies]
+asterias-crypto    = { workspace = true }
+asterias-ledger    = { workspace = true }
+asterias-consensus = { workspace = true }
+asterias-network   = { workspace = true }
+asterias-wallet    = { workspace = true }
+tokio              = { workspace = true }
+axum               = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+postcard           = { workspace = true }
+clap               = { workspace = true }
+thiserror          = { workspace = true }
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true }
+hex                = { workspace = true }
+rand_core          = { workspace = true }
