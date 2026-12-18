@@ -58,26 +58,29 @@ pub fn commitment_to_leaf(c: &[u8; 64]) -> NodeHash {
 
 /// Compute the new value-binding leaf for a note.
 ///
-/// leaf = Poseidon2_16([v_lo, v_hi, 0,0,0,0,0,0, cmt_e[0..8]])[0..8]
+/// leaf = Poseidon2_16([v0, v1, v2, v3, 0,0,0,0, cmt_e[0..8]])[0..8]
 ///
-/// where:
-///   v_lo    = value & 0xFFFFFFFF  (as BabyBear)
-///   v_hi    = value >> 32          (as BabyBear)
-///   cmt_e   = first 8 BabyBear elements of commitment[0..32]
+/// where the 64-bit value is split into four 16-bit limbs:
+///   v0 = bits  0-15, v1 = bits 16-31, v2 = bits 32-47, v3 = bits 48-63
+///   cmt_e = first 8 BabyBear elements of commitment[0..32]
 ///
-/// This binds both the note value and the SHAKE256 commitment opaque hash
-/// to the leaf, so a spend proof can attest to the value in-circuit.
+/// 16-bit limbs are always < BabyBear's prime (≈2^30.9), so no field reduction
+/// occurs and the mapping value → (v0,v1,v2,v3) is injective over u64.
 pub fn note_value_leaf(value: u64, commitment: &[u8; 64]) -> NodeHash {
     use p3_symmetric::Permutation;
     let perm = default_babybear_poseidon2_16();
     let cmt_half: [u8; 32] = commitment[..32].try_into().unwrap();
     let cmt_e = bytes_to_elems(&cmt_half);
-    let v_lo  = BabyBear::from_u64(value & 0xFFFF_FFFF);
-    let v_hi  = BabyBear::from_u64(value >> 32);
+    let v0 = BabyBear::from_u64( value        & 0xFFFF);
+    let v1 = BabyBear::from_u64((value >> 16) & 0xFFFF);
+    let v2 = BabyBear::from_u64((value >> 32) & 0xFFFF);
+    let v3 = BabyBear::from_u64((value >> 48) & 0xFFFF);
     let mut state = [BabyBear::ZERO; 16];
-    state[0] = v_lo;
-    state[1] = v_hi;
-    // state[2..8] = ZERO
+    state[0] = v0;
+    state[1] = v1;
+    state[2] = v2;
+    state[3] = v3;
+    // state[4..8] = ZERO
     state[8..16].copy_from_slice(&cmt_e);
     perm.permute_mut(&mut state);
     elems_to_bytes(state[..8].try_into().unwrap())

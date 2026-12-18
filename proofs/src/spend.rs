@@ -25,11 +25,13 @@
 //   PERM_COLS+9            is_merkle — 1=Merkle, 0=nullifier/vcommit
 //   [PERM_COLS+10..+18)    cmt_e     — constant commitment elements (8 elements)
 //
-// ── Public values (18 BabyBear elements) ─────────────────────────────────────
+// ── Public values (20 BabyBear elements) ─────────────────────────────────────
 //   pv[0..8)   root      — accepted Merkle root
 //   pv[8..16)  nullifier — Poseidon2(nk || leaf)[0..8]
-//   pv[16]     v_lo      — value & 0xFFFF_FFFF
-//   pv[17]     v_hi      — value >> 32
+//   pv[16]     v0        — value bits  0-15
+//   pv[17]     v1        — value bits 16-31
+//   pv[18]     v2        — value bits 32-47
+//   pv[19]     v3        — value bits 48-63
 //
 // ── Constraints ───────────────────────────────────────────────────────────────
 //   1.  Poseidon2 permutation correctness                       (every row, deg 3)
@@ -45,11 +47,13 @@
 //  11.  Nullifier rows (non-last): inputs[8..16] == leaf_lo     (transition, deg 2)
 //  12.  Nullifier rows (non-last): output[0..8] == pv_null      (transition, deg 2)
 //  13.  cmt_e constant across all rows                          (transition, deg 1)
-//  14.  Last row (vcommit): inputs[0]    == pv_v_lo             (deg 2)
-//  15.  Last row (vcommit): inputs[1]    == pv_v_hi             (deg 2)
-//  16.  Last row (vcommit): inputs[2..8] == 0                   (deg 1)
-//  17.  Last row (vcommit): inputs[8..16] == cmt_e              (deg 2)
-//  18.  Last row (vcommit): output[0..8]  == leaf_lo            (deg 2)
+//  14.  Last row (vcommit): inputs[0]    == pv_v0               (deg 2)
+//  15.  Last row (vcommit): inputs[1]    == pv_v1               (deg 2)
+//  16.  Last row (vcommit): inputs[2]    == pv_v2               (deg 2)
+//  17.  Last row (vcommit): inputs[3]    == pv_v3               (deg 2)
+//  18.  Last row (vcommit): inputs[4..8] == 0                   (deg 1)
+//  19.  Last row (vcommit): inputs[8..16] == cmt_e              (deg 2)
+//  20.  Last row (vcommit): output[0..8]  == leaf_lo            (deg 2)
 
 use core::borrow::{Borrow, BorrowMut};
 use core::mem::MaybeUninit;
@@ -82,10 +86,12 @@ pub const TRACE_WIDTH:    usize = PERM_COLS + 2 + 2 * HASH_ELEMS;  // 316
 // ── Public value layout ───────────────────────────────────────────────────────
 
 pub const PV_ROOT_START:      usize = 0;
-pub const PV_NULLIFIER_START: usize = HASH_ELEMS;         // 8
-pub const PV_V_LO:            usize = 2 * HASH_ELEMS;     // 16
-pub const PV_V_HI:            usize = 2 * HASH_ELEMS + 1; // 17
-pub const NUM_PUBLIC_VALUES:  usize = 2 * HASH_ELEMS + 2; // 18
+pub const PV_NULLIFIER_START: usize = HASH_ELEMS;             // 8
+pub const PV_V0:              usize = 2 * HASH_ELEMS;         // 16  bits  0-15
+pub const PV_V1:              usize = 2 * HASH_ELEMS + 1;     // 17  bits 16-31
+pub const PV_V2:              usize = 2 * HASH_ELEMS + 2;     // 18  bits 32-47
+pub const PV_V3:              usize = 2 * HASH_ELEMS + 3;     // 19  bits 48-63
+pub const NUM_PUBLIC_VALUES:  usize = 2 * HASH_ELEMS + 4;     // 20
 
 // ── AIR struct ────────────────────────────────────────────────────────────────
 
@@ -168,8 +174,10 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for SpendAir {
             core::array::from_fn(|j| builder.public_values()[PV_ROOT_START + j]);
         let pv_null: [AB::PublicVar; HASH_ELEMS] =
             core::array::from_fn(|j| builder.public_values()[PV_NULLIFIER_START + j]);
-        let pv_v_lo: AB::PublicVar = builder.public_values()[PV_V_LO];
-        let pv_v_hi: AB::PublicVar = builder.public_values()[PV_V_HI];
+        let pv_v0: AB::PublicVar = builder.public_values()[PV_V0];
+        let pv_v1: AB::PublicVar = builder.public_values()[PV_V1];
+        let pv_v2: AB::PublicVar = builder.public_values()[PV_V2];
+        let pv_v3: AB::PublicVar = builder.public_values()[PV_V3];
 
         // ── 2. is_merkle ∈ {0,1} ─────────────────────────────────────────────
         builder.assert_zero(is_merkle_e.clone() * (is_merkle_e.clone() - AB::Expr::ONE));
@@ -260,13 +268,15 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for SpendAir {
             }
         }
 
-        // ── 14–18. Vcommit row (last row) constraints ─────────────────────────
-        // Proves: leaf_lo = Poseidon2([v_lo, v_hi, 0,0,0,0,0,0, cmt_e[0..8]])[0..8]
+        // ── 14–20. Vcommit row (last row) constraints ─────────────────────────
+        // Proves: leaf_lo = Poseidon2([v0,v1,v2,v3, 0,0,0,0, cmt_e[0..8]])[0..8]
         {
             let mut when_last = builder.when_last_row();
-            when_last.assert_eq(p2.inputs[0].into(), pv_v_lo.into());
-            when_last.assert_eq(p2.inputs[1].into(), pv_v_hi.into());
-            for k in 2..HASH_ELEMS {
+            when_last.assert_eq(p2.inputs[0].into(), pv_v0.into());
+            when_last.assert_eq(p2.inputs[1].into(), pv_v1.into());
+            when_last.assert_eq(p2.inputs[2].into(), pv_v2.into());
+            when_last.assert_eq(p2.inputs[3].into(), pv_v3.into());
+            for k in 4..HASH_ELEMS {
                 when_last.assert_zero(p2.inputs[k].into());
             }
             for j in 0..HASH_ELEMS {
@@ -299,11 +309,15 @@ pub struct SpendWitness {
 fn leaf_e_from_witness(value: u64, cmt_e_bytes: &[u8; 32]) -> [BabyBear; HASH_ELEMS] {
     use p3_symmetric::Permutation;
     let cmt_e_bb = bytes_to_elems(cmt_e_bytes);
-    let v_lo = BabyBear::from_u64(value & 0xFFFF_FFFF);
-    let v_hi = BabyBear::from_u64(value >> 32);
+    let v0 = BabyBear::from_u64( value        & 0xFFFF);
+    let v1 = BabyBear::from_u64((value >> 16) & 0xFFFF);
+    let v2 = BabyBear::from_u64((value >> 32) & 0xFFFF);
+    let v3 = BabyBear::from_u64((value >> 48) & 0xFFFF);
     let mut state = [BabyBear::ZERO; PERM_WIDTH];
-    state[0] = v_lo;
-    state[1] = v_hi;
+    state[0] = v0;
+    state[1] = v1;
+    state[2] = v2;
+    state[3] = v3;
     for j in 0..HASH_ELEMS { state[8 + j] = cmt_e_bb[j]; }
     p3_baby_bear::default_babybear_poseidon2_16().permute_mut(&mut state);
     core::array::from_fn(|j| state[j])
@@ -348,11 +362,15 @@ impl SpendWitness {
         let leaf_e = leaf_e_from_witness(self.value, &self.cmt_e);
 
         // ── Vcommit row input ─────────────────────────────────────────────────
-        let v_lo_bb = BabyBear::from_u64(self.value & 0xFFFF_FFFF);
-        let v_hi_bb = BabyBear::from_u64(self.value >> 32);
+        let v0_bb = BabyBear::from_u64( self.value        & 0xFFFF);
+        let v1_bb = BabyBear::from_u64((self.value >> 16) & 0xFFFF);
+        let v2_bb = BabyBear::from_u64((self.value >> 32) & 0xFFFF);
+        let v3_bb = BabyBear::from_u64((self.value >> 48) & 0xFFFF);
         let mut vc_input = [BabyBear::ZERO; PERM_WIDTH];
-        vc_input[0] = v_lo_bb;
-        vc_input[1] = v_hi_bb;
+        vc_input[0] = v0_bb;
+        vc_input[1] = v1_bb;
+        vc_input[2] = v2_bb;
+        vc_input[3] = v3_bb;
         for j in 0..HASH_ELEMS { vc_input[8 + j] = cmt_e_bb[j]; }
         let (vc_row_data, _vc_out) = gen_perm_row(vc_input, &rc);
 
@@ -411,13 +429,17 @@ impl SpendWitness {
 }
 
 pub fn public_values(root: &[u8; 32], nullifier: &[u8; 32], value: u64) -> Vec<BabyBear> {
-    let v_lo = BabyBear::from_u64(value & 0xFFFF_FFFF);
-    let v_hi = BabyBear::from_u64(value >> 32);
+    let v0 = BabyBear::from_u64( value        & 0xFFFF);
+    let v1 = BabyBear::from_u64((value >> 16) & 0xFFFF);
+    let v2 = BabyBear::from_u64((value >> 32) & 0xFFFF);
+    let v3 = BabyBear::from_u64((value >> 48) & 0xFFFF);
     let mut pv = Vec::with_capacity(NUM_PUBLIC_VALUES);
     pv.extend_from_slice(&bytes_to_elems(root));
     pv.extend_from_slice(&bytes_to_elems(nullifier));
-    pv.push(v_lo);
-    pv.push(v_hi);
+    pv.push(v0);
+    pv.push(v1);
+    pv.push(v2);
+    pv.push(v3);
     pv
 }
 
@@ -645,9 +667,9 @@ mod tests {
         let (witness, root, nf) = make_witness(false);
         let value = witness.value;
         let pv    = public_values(&root, &nf, value);
-        // pv contains root[8] + nullifier[8] + v_lo + v_hi = 18 elements.
+        // pv contains root[8] + nullifier[8] + v0 + v1 + v2 + v3 = 20 elements.
         assert_eq!(pv.len(), NUM_PUBLIC_VALUES);
-        assert_eq!(pv.len(), 18);
+        assert_eq!(pv.len(), 20);
         // The leaf (32 bytes) must NOT appear verbatim in pv bytes.
         let pv_bytes: Vec<u8> = pv.iter()
             .flat_map(|e| e.as_canonical_u32().to_le_bytes())
