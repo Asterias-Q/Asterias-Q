@@ -115,12 +115,11 @@ async fn run_peer(
         let tip_hash = n.chain.tip_hash();
         drop(n);
 
-        if height == 0 {
-            if writer.send(&Message::GetSnapshot).await.is_err() {
+        if height == 0
+            && writer.send(&Message::GetSnapshot).await.is_err() {
                 peer_map.lock().await.remove(&peer_id);
                 return;
             }
-        }
 
         let status = Message::StatusUpdate { height, tip_hash };
         if writer.send(&status).await.is_err() {

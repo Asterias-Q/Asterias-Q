@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 // Batch ownership proof AIR — k=2 witnesses, one STARK.
 //
 // Proves that the prover knows two spend_keys such that:
@@ -179,7 +180,7 @@ fn make_ownership_row(
 
     let rc = canonical_rc();
     let mut perm_data = [MaybeUninit::<BabyBear>::uninit(); PERM_COLS];
-    let perm_cols: &mut MaybeUninitCols = (&mut perm_data[..]).borrow_mut();
+    let perm_cols: &mut MaybeUninitCols = perm_data[..].borrow_mut();
     generate_trace_rows_for_perm::<
         BabyBear,
         GenericPoseidon2LinearLayersBabyBear,

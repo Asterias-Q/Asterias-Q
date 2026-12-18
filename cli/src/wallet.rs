@@ -101,6 +101,7 @@ impl WalletFile {
     }
 
     /// Ingest a block's transactions: update leaf_hashes and discover owned notes.
+    #[allow(dead_code)]
     pub fn ingest_block(
         &mut self,
         txs:  &[Transaction],

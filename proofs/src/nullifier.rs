@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 // NullifierAir — proves Poseidon2(nk || leaf) = nullifier without revealing nk.
 //
 // A transaction reveals `nullifier` on-chain (to prevent double-spends) and
@@ -151,7 +152,7 @@ fn make_nullifier_row(nk: &[u8; 32], leaf: &[u8; 32]) -> Vec<BabyBear> {
 
     let rc = canonical_rc();
     let mut perm_data = [MaybeUninit::<BabyBear>::uninit(); PERM_COLS];
-    let perm_cols: &mut MaybeUninitCols = (&mut perm_data[..]).borrow_mut();
+    let perm_cols: &mut MaybeUninitCols = perm_data[..].borrow_mut();
     generate_trace_rows_for_perm::<
         BabyBear,
         GenericPoseidon2LinearLayersBabyBear,

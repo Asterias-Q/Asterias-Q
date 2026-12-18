@@ -83,7 +83,7 @@ pub fn load_chain(data_dir: &Path) -> Result<Chain, PersistError> {
         let mut paths: Vec<_> = fs::read_dir(&dir)?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| p.extension().map_or(false, |x| x == "bin"))
+            .filter(|p| p.extension().is_some_and(|x| x == "bin"))
             .collect();
         paths.sort();
 

@@ -14,6 +14,7 @@
 // for block building.  Call `remove_confirmed(block)` after a successful
 // `Chain::apply_block` to evict transactions whose nullifiers are now spent.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use asterias_crypto::nullifier::Nullifier;
@@ -116,7 +117,7 @@ impl Mempool {
     /// built block is accepted to actually evict the selected transactions.
     pub fn select(&self, max_count: usize) -> Vec<Transaction> {
         let mut sorted: Vec<&Transaction> = self.pending.iter().collect();
-        sorted.sort_by(|a, b| b.fee.cmp(&a.fee));
+        sorted.sort_by_key(|tx| Reverse(tx.fee));
         sorted.into_iter().take(max_count).cloned().collect()
     }
 

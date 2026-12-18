@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 // Ownership proof AIR.
 //
 // Proves: the prover knows a spend_key such that
@@ -230,7 +231,7 @@ impl OwnershipWitness {
 
         let rc = canonical_rc();
         let mut perm_data = [MaybeUninit::<BabyBear>::uninit(); PERM_COLS];
-        let perm_cols: &mut MaybeUninitCols = (&mut perm_data[..]).borrow_mut();
+        let perm_cols: &mut MaybeUninitCols = perm_data[..].borrow_mut();
         generate_trace_rows_for_perm::<
             BabyBear,
             GenericPoseidon2LinearLayersBabyBear,

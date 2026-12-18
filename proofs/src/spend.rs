@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 // SpendAir — membership + nullifier + value-commitment proof with PRIVATE leaf.
 //
 // In the original design, the leaf hash was a public value shared between
@@ -118,7 +119,7 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for SpendAir {
         let local = main.current_slice();
         let next  = main.next_slice();
 
-        let p2: &P2Cols<AB::Var> = (&local[..PERM_COLS]).borrow();
+        let p2: &P2Cols<AB::Var> = local[..PERM_COLS].borrow();
 
         // ── 1. Poseidon2 permutation correctness (every row) ─────────────────
         {
@@ -242,7 +243,7 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for SpendAir {
 
         // ── 9–10. Transition constraints ──────────────────────────────────────
         {
-            let p2_next: &P2Cols<AB::Var> = (&next[..PERM_COLS]).borrow();
+            let p2_next: &P2Cols<AB::Var> = next[..PERM_COLS].borrow();
             let next_dir_e: AB::Expr = next[COL_DIR].into();
             let next_is_merkle_e: AB::Expr = next[COL_IS_MERKLE].into();
             let next_current: [AB::Expr; HASH_ELEMS] = core::array::from_fn(|j| {
@@ -318,7 +319,7 @@ fn leaf_e_from_witness(value: u64, cmt_e_bytes: &[u8; 32]) -> [BabyBear; HASH_EL
     state[1] = v1;
     state[2] = v2;
     state[3] = v3;
-    for j in 0..HASH_ELEMS { state[8 + j] = cmt_e_bb[j]; }
+    state[8..8 + HASH_ELEMS].copy_from_slice(&cmt_e_bb);
     p3_baby_bear::default_babybear_poseidon2_16().permute_mut(&mut state);
     core::array::from_fn(|j| state[j])
 }
@@ -329,7 +330,7 @@ fn gen_perm_row(
 ) -> ([BabyBear; PERM_COLS], [BabyBear; HASH_ELEMS]) {
     let mut data = [MaybeUninit::<BabyBear>::uninit(); PERM_COLS];
     {
-        let cols: &mut MaybeUninitCols = (&mut data[..]).borrow_mut();
+        let cols: &mut MaybeUninitCols = data[..].borrow_mut();
         generate_trace_rows_for_perm::<
             BabyBear, GenericPoseidon2LinearLayersBabyBear,
             PERM_WIDTH, 7, 1,
@@ -338,7 +339,7 @@ fn gen_perm_row(
         >(cols, input, rc);
     }
     let output: [BabyBear; HASH_ELEMS] = {
-        let cols: &MaybeUninitCols = (&data[..]).borrow();
+        let cols: &MaybeUninitCols = data[..].borrow();
         core::array::from_fn(|j| unsafe {
             cols.ending_full_rounds[BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS - 1]
                 .post[j].assume_init()
@@ -371,7 +372,7 @@ impl SpendWitness {
         vc_input[1] = v1_bb;
         vc_input[2] = v2_bb;
         vc_input[3] = v3_bb;
-        for j in 0..HASH_ELEMS { vc_input[8 + j] = cmt_e_bb[j]; }
+        vc_input[8..8 + HASH_ELEMS].copy_from_slice(&cmt_e_bb);
         let (vc_row_data, _vc_out) = gen_perm_row(vc_input, &rc);
 
         // ── Merkle rows (0..depth) ────────────────────────────────────────────

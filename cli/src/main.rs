@@ -391,7 +391,7 @@ async fn cmd_history(node_url: &str, wallet_path: &Path) -> Result<(), Box<dyn s
     println!("height: {}  |  notes: {}  |  balance: {} base units",
         w.synced_height, w.owned.len(), spendable);
     println!();
-    println!("{:<8}  {:<10}  {:<10}  {}", "height", "value", "status", "nullifier");
+    println!("{:<8}  {:<10}  {:<10}  nullifier", "height", "value", "status");
     println!("{}", "-".repeat(56));
 
     // Zip notes with their received heights, sort by leaf_index.

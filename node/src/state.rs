@@ -36,6 +36,7 @@ pub struct AsteriasNode {
 }
 
 impl AsteriasNode {
+    #[allow(dead_code)]
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             chain:   Chain::new(),
@@ -78,7 +79,7 @@ impl AsteriasNode {
     /// Save a snapshot if we just crossed a snapshot interval boundary.
     fn maybe_save_snapshot(&self) {
         let h = self.chain.height();
-        if h % persist::SNAPSHOT_INTERVAL == 0 {
+        if h.is_multiple_of(persist::SNAPSHOT_INTERVAL) {
             let snap = self.chain.snapshot();
             if let Err(e) = persist::save_snapshot(&self.data_dir, &snap) {
                 tracing::warn!("failed to save snapshot at {h}: {e}");

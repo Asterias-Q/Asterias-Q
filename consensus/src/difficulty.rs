@@ -44,7 +44,7 @@ pub fn adjust(current: u32, window_start_ts: u64, window_end_ts: u64) -> u32 {
         current.saturating_add(1).min(MAX_DIFFICULTY)
     } else if actual_secs > target_secs * 2 {
         // Blocks came in too slow — decrease difficulty.
-        current.saturating_sub(1).max(MIN_DIFFICULTY)
+        current.saturating_sub(1)
     } else {
         current
     }
@@ -52,7 +52,7 @@ pub fn adjust(current: u32, window_start_ts: u64, window_end_ts: u64) -> u32 {
 
 /// True if `height` is the last block of an adjustment window.
 pub fn is_adjustment_block(height: u64) -> bool {
-    height > 0 && height % ADJUSTMENT_WINDOW == 0
+    height > 0 && height.is_multiple_of(ADJUSTMENT_WINDOW)
 }
 
 #[cfg(test)]

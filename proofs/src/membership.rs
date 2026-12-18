@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 // Merkle membership proof AIR with Poseidon2 hash correctness.
 //
 // Proves: a note commitment is a leaf of the global commitment tree at a
@@ -178,7 +179,7 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for MembershipAir {
         let next  = main.next_slice();
 
         // Borrow first PERM_COLS columns of local/next as Poseidon2Cols layout.
-        let p2: &P2Cols<AB::Var> = (&local[..PERM_COLS]).borrow();
+        let p2: &P2Cols<AB::Var> = local[..PERM_COLS].borrow();
 
         // ── 1. Poseidon2 permutation correctness ─────────────────────────────
         {
@@ -243,7 +244,7 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for MembershipAir {
 
         // ── 4. Transition: parent == next.current ────────────────────────────
         {
-            let p2_next: &P2Cols<AB::Var> = (&next[..PERM_COLS]).borrow();
+            let p2_next: &P2Cols<AB::Var> = next[..PERM_COLS].borrow();
             let next_dir_e: AB::Expr = next[COL_DIR].into();
             let next_current: [AB::Expr; HASH_ELEMS] = core::array::from_fn(|j| {
                 let nl: AB::Expr = p2_next.inputs[j].into();
@@ -323,7 +324,7 @@ impl MembershipWitness {
 
             // Fill Poseidon2 columns via the library's trace generator.
             let mut perm_data = [MaybeUninit::<BabyBear>::uninit(); PERM_COLS];
-            let perm_cols: &mut MaybeUninitCols = (&mut perm_data[..]).borrow_mut();
+            let perm_cols: &mut MaybeUninitCols = perm_data[..].borrow_mut();
             generate_trace_rows_for_perm::<
                 BabyBear,
                 GenericPoseidon2LinearLayersBabyBear,

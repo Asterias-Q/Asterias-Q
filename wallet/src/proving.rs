@@ -72,6 +72,7 @@ pub struct TransactionProof {
     ///   1. The leaf is on an authenticated Merkle path to `accepted_root`.
     ///   2. Poseidon2(nk || leaf) == nullifier.
     ///   3. leaf == Poseidon2([v_lo, v_hi, 0×6, cmt_e])[0..8].
+    ///
     /// The leaf is a private witness; the proof reveals root + nullifier + value.
     pub spend_proofs:            Vec<AsteriasProof>,
     /// Depth of the Merkle tree used for all spend proofs in this bundle.

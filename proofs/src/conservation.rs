@@ -120,7 +120,7 @@ impl<AB: AirBuilder> Air<AB> for ConservationAir {
             for j in 0..NUM_LIMB_BITS {
                 let bje: AB::Expr = local[bstart + j].into();
                 builder.assert_zero(bje.clone() * (bje.clone() - AB::Expr::ONE));
-                bit_sum = bit_sum + AB::Expr::from_u64(pow2) * bje;
+                bit_sum += AB::Expr::from_u64(pow2) * bje;
                 pow2 <<= 1;
             }
             builder.assert_eq(local[lcol].into(), bit_sum.clone());
