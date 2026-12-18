@@ -1,0 +1,56 @@
+version: "3.9"
+
+# ── Asterias-Q devnet: two nodes peered together ──────────────────────────────
+#
+# Usage:
+#   docker compose up           # start both nodes
+#   docker compose up node1     # start only node1
+#
+# Node1 mines blocks; node2 syncs from node1 via peer exchange.
+# Both nodes expose RPC on different host ports.
+#
+# To use a miner seed (so coinbase notes are spendable):
+#   MINER_SEED=<32-byte-hex> docker compose up
+
+services:
+  node1:
+    build: .
+    container_name: asterias-node1
+    ports:
+      - "7000:7000"    # P2P
+      - "8080:8080"    # RPC
+    volumes:
+      - node1-data:/data
+    environment:
+      - RUST_LOG=info
+    command:
+      - "--data-dir=/data"
+      - "--listen=0.0.0.0:7000"
+      - "--rpc=0.0.0.0:8080"
+      - "--no-default-peers"
+      - "--mine-interval=10"
+      - "--difficulty=0"
+      ${MINER_SEED:+- "--miner-seed=${MINER_SEED}"}
+
+  node2:
+    build: .
+    container_name: asterias-node2
+    ports:
+      - "7001:7000"    # P2P
+      - "8081:8080"    # RPC
+    volumes:
+      - node2-data:/data
+    environment:
+      - RUST_LOG=info
+    command:
+      - "--data-dir=/data"
+      - "--listen=0.0.0.0:7000"
+      - "--rpc=0.0.0.0:8080"
+      - "--no-default-peers"
+      - "--peers=node1:7000"
+    depends_on:
+      - node1
+
+volumes:
+  node1-data:
+  node2-data:

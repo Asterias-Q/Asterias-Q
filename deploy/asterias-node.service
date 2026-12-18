@@ -1,0 +1,26 @@
+[Unit]
+Description=Asterias-Q post-quantum privacy node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=asterias
+Group=asterias
+ExecStart=/usr/local/bin/asterias-node \
+    --data-dir /var/lib/asterias/data \
+    --listen 0.0.0.0:7000 \
+    --rpc 127.0.0.1:8080 \
+    --difficulty 16
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=65536
+
+# Hardening
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/asterias/data
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
