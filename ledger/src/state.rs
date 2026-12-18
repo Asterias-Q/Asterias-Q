@@ -63,9 +63,13 @@ impl LedgerState {
             }
         }
 
-        // Commit outputs.
-        for commitment in &tx.output_commitments {
-            self.tree.insert(commitment);
+        // Commit outputs using value-binding leaf formula when values are present.
+        for (i, commitment) in tx.output_commitments.iter().enumerate() {
+            if i < tx.output_values.len() {
+                self.tree.insert_note(tx.output_values[i], commitment);
+            } else {
+                self.tree.insert(commitment);
+            }
         }
 
         // Record nullifiers.

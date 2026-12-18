@@ -39,6 +39,13 @@ impl Note {
         commitment::commit(DOMAIN_NOTE, &self.canonical_encode())
     }
 
+    /// Value-binding Merkle leaf for this note.
+    ///
+    /// = Poseidon2_16([v_lo, v_hi, 0,0,0,0,0,0, cmt_e[0..8]])[0..8]
+    pub fn leaf_hash(&self) -> [u8; 32] {
+        crate::tree::note_value_leaf(self.value, &self.commitment().0)
+    }
+
     /// Inverse of `canonical_encode`. Returns `None` if `bytes` is the wrong
     /// length or carries an unrecognised version tag.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {

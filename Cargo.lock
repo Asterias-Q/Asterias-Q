@@ -212,6 +212,7 @@ name = "asterias-proofs"
 version = "0.1.0"
 dependencies = [
  "asterias-crypto",
+ "asterias-ledger",
  "p3-air",
  "p3-baby-bear",
  "p3-challenger",

@@ -191,7 +191,7 @@ async fn cmd_sync(node_url: &str, wallet_path: &Path) -> Result<(), Box<dyn std:
     // Scan all new transactions for owned notes.
     let ws = asterias_wallet::recovery::recover_wallet(&dk, &ek, &nk.0, new_txs.iter());
     for note in &ws.notes {
-        let leaf_hash = asterias_ledger::tree::commitment_to_leaf(&note.commitment);
+        let leaf_hash = asterias_ledger::tree::note_value_leaf(note.note.value, &note.commitment);
         let global_idx = match leaf_index_map.get(&leaf_hash) {
             Some(&idx) => idx,
             None       => continue,
@@ -340,11 +340,11 @@ async fn cmd_send(
             encrypted_notes,
             vec![],
             fee,
-        )
+        ).with_output_values(output_values)
     } else {
         println!("generating ZK proofs (this may take a while)…");
         let bundle = asterias_wallet::proving::prove_transaction(&inputs, &output_values, fee);
-        asterias_wallet::proving::build_transaction(&inputs, output_commitments, encrypted_notes, bundle, fee)
+        asterias_wallet::proving::build_transaction(&inputs, output_commitments, encrypted_notes, bundle, output_values, fee)
     };
 
     // POST to node.

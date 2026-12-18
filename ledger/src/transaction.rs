@@ -21,6 +21,11 @@ pub struct Transaction {
     pub proof: Vec<u8>,
     /// Miner fee in base units.
     pub fee: u64,
+    /// Plaintext output values in insertion order (required for conservation linkage).
+    /// Empty on stripped/legacy/devnet transactions; the chain verifier skips
+    /// the arithmetic conservation check for transactions with empty proof bytes.
+    #[serde(default)]
+    pub output_values: Vec<u64>,
 }
 
 /// Recipient-encrypted note payload: ML-KEM ciphertext + AES-256-GCM ciphertext.
@@ -63,7 +68,14 @@ impl Transaction {
             encrypted_notes,
             proof,
             fee,
+            output_values: Vec::new(),
         }
+    }
+
+    /// Builder-style setter for output values (conservation linkage).
+    pub fn with_output_values(mut self, values: Vec<u64>) -> Self {
+        self.output_values = values;
+        self
     }
 
     // ── Data-availability helpers ──────────────────────────────────────────────

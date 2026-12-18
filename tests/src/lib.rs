@@ -50,7 +50,7 @@ mod transaction_lifecycle {
 
         // 3. Insert input into a Merkle tree and obtain a Merkle proof.
         let mut tree  = MerkleTree::new();
-        let leaf_idx  = tree.insert(&input.commitment().0);
+        let leaf_idx  = tree.insert_note(input.value, &input.commitment().0);
         let mp        = tree.prove(leaf_idx).unwrap();
 
         // 4. Create output note (499 coin to self; fee = 1).
@@ -71,6 +71,7 @@ mod transaction_lifecycle {
             vec![output.commitment().0],
             vec![dummy_encrypted()],
             bundle,
+            vec![output.value],
             1,
         );
 
@@ -117,8 +118,8 @@ mod transaction_lifecycle {
         let note_b = Note::new(400, note::owner_commitment(&sk_b, &rho_b), rho_b, [1u8; 32]);
 
         let mut tree = MerkleTree::new();
-        let idx_a = tree.insert(&note_a.commitment().0);
-        let idx_b = tree.insert(&note_b.commitment().0);
+        let idx_a = tree.insert_note(note_a.value, &note_a.commitment().0);
+        let idx_b = tree.insert_note(note_b.value, &note_b.commitment().0);
         let mp_a = tree.prove(idx_a).unwrap();
         let mp_b = tree.prove(idx_b).unwrap();
 
@@ -134,6 +135,7 @@ mod transaction_lifecycle {
             vec![[0xC0u8; 64], [0xC1u8; 64]],
             vec![dummy_encrypted(), dummy_encrypted()],
             bundle,
+            vec![500u64, 450u64],
             50,
         );
 

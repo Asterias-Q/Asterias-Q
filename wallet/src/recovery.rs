@@ -11,7 +11,7 @@ use asterias_crypto::{
     kem::{Dk, Ek},
     nullifier,
 };
-use asterias_ledger::{note::Note, transaction::Transaction, tree::commitment_to_leaf};
+use asterias_ledger::{note::Note, transaction::Transaction, tree::note_value_leaf};
 
 use crate::discovery::scan_transaction;
 
@@ -78,7 +78,7 @@ pub fn recover_wallet<'a>(
         for scanned in found {
             let commitment = tx.output_commitments[scanned.output_index];
             let leaf_index = next_leaf + scanned.output_index as u64;
-            let leaf       = commitment_to_leaf(&commitment);
+            let leaf       = note_value_leaf(scanned.note.value, &commitment);
             let nf         = nullifier::derive(nullifier_key, &leaf);
             notes.push(OwnedNote {
                 note:       scanned.note,
@@ -205,8 +205,8 @@ mod tests {
         // Tx 1: Alice receives note.
         let tx1 = coinbase_tx(&ek, &note, [0xFFu8; 32]);
 
-        // Compute nullifier as the spender would (via leaf hash, not raw commitment).
-        let leaf = commitment_to_leaf(&commitment);
+        // Compute nullifier as the spender would (via value-binding leaf formula).
+        let leaf = asterias_ledger::tree::note_value_leaf(note.value, &commitment);
         let nf = nullifier::derive(&nk, &leaf);
 
         // Tx 2: Alice spends it (output goes to some other key — doesn't matter here).

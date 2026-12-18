@@ -142,7 +142,7 @@ mod tests {
         let oc  = note::owner_commitment(&sk, &rho);
         let note = Note::new(value, oc, rho, [seed.wrapping_add(2); 32]);
         let mut tree = MerkleTree::new();
-        let idx = tree.insert(&note.commitment().0);
+        let idx = tree.insert_note(note.value, &note.commitment().0);
         let mp  = tree.prove(idx).unwrap();
         (SpendInfo { note, spend_key: sk, nullifier_key: nk, merkle_proof: mp }, value)
     }

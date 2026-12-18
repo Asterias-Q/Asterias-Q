@@ -1,47 +1,55 @@
-// SpendAir — membership + nullifier proof with PRIVATE leaf.
+// SpendAir — membership + nullifier + value-commitment proof with PRIVATE leaf.
 //
 // In the original design, the leaf hash was a public value shared between
 // MembershipAir and NullifierAir.  Publishing the leaf reveals exactly which
 // UTXO is being spent, breaking sender privacy.
 //
-// SpendAir fixes this by proving both sub-statements in a single STARK with
-// the leaf as a private witness column.  Observers see only the Merkle root
-// (already public on-chain) and the nullifier (required to prevent double-spends).
+// SpendAir fixes this by proving all three sub-statements in a single STARK
+// with the leaf as a private witness column.  Observers see only the Merkle
+// root (already public on-chain), the nullifier (required to prevent
+// double-spends), and the note value (required for conservation linkage).
 //
 // ── Trace structure ───────────────────────────────────────────────────────────
 //
 //   Rows 0..depth-1  (is_merkle=1):  Merkle path computation (bottom → root)
-//   Rows depth..n-1  (is_merkle=0):  Nullifier computation   (all identical)
+//   Rows depth..n-2  (is_merkle=0):  Nullifier computation (Poseidon2(nk||leaf))
+//   Row  n-1         (is_merkle=0):  Value-commit row (last row)
+//                                    proves leaf = Poseidon2([v_lo,v_hi,0×6,cmt_e])
 //
-//   n = (depth + 1).next_power_of_two()
+//   n = (depth + 2).next_power_of_two()
 //
-//   All rows contain one Poseidon2 permutation:
-//     Merkle rows:   Poseidon2(left || right) → parent
-//     Nullifier rows: Poseidon2(nk   || leaf)  → nullifier
-//
-// ── Columns (308 total) ───────────────────────────────────────────────────────
+// ── Columns (316 total) ───────────────────────────────────────────────────────
 //   [0..PERM_COLS)         Poseidon2Cols layout (298)
-//   PERM_COLS              dir       — direction bit (unused on nullifier rows)
-//   [PERM_COLS+1..+9)      leaf_lo   — constant leaf register (8 BabyBear elements)
-//   PERM_COLS+9            is_merkle — 1 for Merkle rows, 0 for nullifier/padding
+//   PERM_COLS              dir       — direction bit
+//   [PERM_COLS+1..+9)      leaf_lo   — constant private leaf (8 elements)
+//   PERM_COLS+9            is_merkle — 1=Merkle, 0=nullifier/vcommit
+//   [PERM_COLS+10..+18)    cmt_e     — constant commitment elements (8 elements)
 //
-// ── Public values (16 BabyBear elements) ─────────────────────────────────────
+// ── Public values (18 BabyBear elements) ─────────────────────────────────────
 //   pv[0..8)   root      — accepted Merkle root
 //   pv[8..16)  nullifier — Poseidon2(nk || leaf)[0..8]
+//   pv[16]     v_lo      — value & 0xFFFF_FFFF
+//   pv[17]     v_hi      — value >> 32
 //
 // ── Constraints ───────────────────────────────────────────────────────────────
 //   1.  Poseidon2 permutation correctness                       (every row, deg 3)
 //   2.  is_merkle ∈ {0,1}                                       (every row, deg 2)
 //   3.  dir ∈ {0,1}                                             (every row, deg 2)
-//   4.  leaf_lo[j] constant across all rows                     (transition, deg 1)
-//   5.  is_merkle non-increasing: (1−is_merkle)·next.is_merkle=0  (transition, deg 2)
+//   4.  leaf_lo constant across all rows                        (transition, deg 1)
+//   5.  is_merkle non-increasing                                (transition, deg 2)
 //   6.  First row: is_merkle = 1                                (deg 1)
 //   7.  Last row:  is_merkle = 0                                (deg 1)
-//   8.  First row: current == leaf_lo   (leaf ↔ Merkle start)  (deg 1)
+//   8.  First row: current == leaf_lo                           (deg 1)
 //   9.  Merkle→Merkle transition: parent == next.current        (deg 3)
-//  10.  Last Merkle row (Merkle→Null): parent == pv_root        (deg 3)
-//  11.  Nullifier rows: inputs[8..16] == leaf_lo                (deg 2)
-//  12.  Nullifier rows: output[0..8]  == pv_nullifier           (deg 2)
+//  10.  Last Merkle row (Merkle→null): parent == pv_root        (deg 3)
+//  11.  Nullifier rows (non-last): inputs[8..16] == leaf_lo     (transition, deg 2)
+//  12.  Nullifier rows (non-last): output[0..8] == pv_null      (transition, deg 2)
+//  13.  cmt_e constant across all rows                          (transition, deg 1)
+//  14.  Last row (vcommit): inputs[0]    == pv_v_lo             (deg 2)
+//  15.  Last row (vcommit): inputs[1]    == pv_v_hi             (deg 2)
+//  16.  Last row (vcommit): inputs[2..8] == 0                   (deg 1)
+//  17.  Last row (vcommit): inputs[8..16] == cmt_e              (deg 2)
+//  18.  Last row (vcommit): output[0..8]  == leaf_lo            (deg 2)
 
 use core::borrow::{Borrow, BorrowMut};
 use core::mem::MaybeUninit;
@@ -65,16 +73,19 @@ use crate::membership::{
 
 // ── Column layout ─────────────────────────────────────────────────────────────
 
-pub const COL_DIR:        usize = PERM_COLS;
-pub const COL_LEAF_LO:    usize = PERM_COLS + 1;                // [299..307)
-pub const COL_IS_MERKLE:  usize = PERM_COLS + 1 + HASH_ELEMS;  // 307
-pub const TRACE_WIDTH:    usize = PERM_COLS + 1 + HASH_ELEMS + 1; // 308
+pub const COL_DIR:        usize = PERM_COLS;                        // 298
+pub const COL_LEAF_LO:    usize = PERM_COLS + 1;                    // 299..307
+pub const COL_IS_MERKLE:  usize = PERM_COLS + 1 + HASH_ELEMS;      // 307
+pub const COL_CMT_E:      usize = PERM_COLS + 1 + HASH_ELEMS + 1;  // 308..316
+pub const TRACE_WIDTH:    usize = PERM_COLS + 2 + 2 * HASH_ELEMS;  // 316
 
 // ── Public value layout ───────────────────────────────────────────────────────
 
 pub const PV_ROOT_START:      usize = 0;
-pub const PV_NULLIFIER_START: usize = HASH_ELEMS;
-pub const NUM_PUBLIC_VALUES:  usize = 2 * HASH_ELEMS; // 16
+pub const PV_NULLIFIER_START: usize = HASH_ELEMS;         // 8
+pub const PV_V_LO:            usize = 2 * HASH_ELEMS;     // 16
+pub const PV_V_HI:            usize = 2 * HASH_ELEMS + 1; // 17
+pub const NUM_PUBLIC_VALUES:  usize = 2 * HASH_ELEMS + 2; // 18
 
 // ── AIR struct ────────────────────────────────────────────────────────────────
 
@@ -149,12 +160,16 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for SpendAir {
         let is_merkle_e: AB::Expr = local[COL_IS_MERKLE].into();
         let leaf_lo: [AB::Expr; HASH_ELEMS] =
             core::array::from_fn(|j| local[COL_LEAF_LO + j].into());
+        let cmt_e: [AB::Expr; HASH_ELEMS] =
+            core::array::from_fn(|j| local[COL_CMT_E + j].into());
 
-        // Copy public values before any `when_*` calls to avoid borrow conflict.
+        // Extract all public values before any builder context borrows.
         let pv_root: [AB::PublicVar; HASH_ELEMS] =
             core::array::from_fn(|j| builder.public_values()[PV_ROOT_START + j]);
         let pv_null: [AB::PublicVar; HASH_ELEMS] =
             core::array::from_fn(|j| builder.public_values()[PV_NULLIFIER_START + j]);
+        let pv_v_lo: AB::PublicVar = builder.public_values()[PV_V_LO];
+        let pv_v_hi: AB::PublicVar = builder.public_values()[PV_V_HI];
 
         // ── 2. is_merkle ∈ {0,1} ─────────────────────────────────────────────
         builder.assert_zero(is_merkle_e.clone() * (is_merkle_e.clone() - AB::Expr::ONE));
@@ -162,14 +177,16 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for SpendAir {
         // ── 3. dir ∈ {0,1} ───────────────────────────────────────────────────
         builder.assert_zero(dir_e.clone() * (dir_e.clone() - AB::Expr::ONE));
 
-        // ── 11. Nullifier rows: inputs[8..16] == leaf_lo ─────────────────────
-        // ── 12. Nullifier rows: output[0..8] == pv_nullifier ─────────────────
+        // ── 11-12. Nullifier rows (non-last): constrain inputs and output ─────
+        // when_transition skips the last row (vcommit), so this only fires on
+        // nullifier rows (and Merkle rows, where is_merkle silences it).
         {
             let not_merkle = AB::Expr::ONE - is_merkle_e.clone();
+            let mut when_t = builder.when_transition();
             for j in 0..HASH_ELEMS {
                 let inp_j: AB::Expr = p2.inputs[HASH_ELEMS + j].into();
-                builder.assert_zero(not_merkle.clone() * (inp_j - leaf_lo[j].clone()));
-                builder.assert_zero(
+                when_t.assert_zero(not_merkle.clone() * (inp_j - leaf_lo[j].clone()));
+                when_t.assert_zero(
                     not_merkle.clone() * (parent[j].clone() - pv_null[j].into()),
                 );
             }
@@ -184,11 +201,20 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for SpendAir {
             }
         }
 
+        // ── 13. cmt_e constant ───────────────────────────────────────────────
+        {
+            let mut when_t = builder.when_transition();
+            for j in 0..HASH_ELEMS {
+                let next_cmt: AB::Expr = next[COL_CMT_E + j].into();
+                when_t.assert_eq(cmt_e[j].clone(), next_cmt);
+            }
+        }
+
         // ── 5. is_merkle non-increasing ───────────────────────────────────────
         {
             let next_is_merkle: AB::Expr = next[COL_IS_MERKLE].into();
             builder.when_transition().assert_zero(
-                (AB::Expr::ONE - is_merkle_e.clone()) * next_is_merkle.clone(),
+                (AB::Expr::ONE - is_merkle_e.clone()) * next_is_merkle,
             );
         }
 
@@ -207,7 +233,6 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for SpendAir {
         }
 
         // ── 9–10. Transition constraints ──────────────────────────────────────
-        // Compute next.current before borrowing builder for when_transition.
         {
             let p2_next: &P2Cols<AB::Var> = (&next[..PERM_COLS]).borrow();
             let next_dir_e: AB::Expr = next[COL_DIR].into();
@@ -218,7 +243,6 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for SpendAir {
                 nl.clone() + (nr - nl) * next_dir_e.clone()
             });
 
-            // Selector for Merkle→Merkle vs. Merkle→Nullifier.
             let merkle_to_merkle = is_merkle_e.clone() * next_is_merkle_e.clone();
             let merkle_to_null   = is_merkle_e.clone() * (AB::Expr::ONE - next_is_merkle_e);
 
@@ -235,13 +259,30 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for SpendAir {
                 );
             }
         }
+
+        // ── 14–18. Vcommit row (last row) constraints ─────────────────────────
+        // Proves: leaf_lo = Poseidon2([v_lo, v_hi, 0,0,0,0,0,0, cmt_e[0..8]])[0..8]
+        {
+            let mut when_last = builder.when_last_row();
+            when_last.assert_eq(p2.inputs[0].into(), pv_v_lo.into());
+            when_last.assert_eq(p2.inputs[1].into(), pv_v_hi.into());
+            for k in 2..HASH_ELEMS {
+                when_last.assert_zero(p2.inputs[k].into());
+            }
+            for j in 0..HASH_ELEMS {
+                when_last.assert_eq(p2.inputs[HASH_ELEMS + j].into(), cmt_e[j].clone());
+            }
+            for j in 0..HASH_ELEMS {
+                when_last.assert_eq(parent[j].clone(), leaf_lo[j].clone());
+            }
+        }
     }
 }
 
 // ── Witness / trace generation ────────────────────────────────────────────────
 
 pub struct SpendWitness {
-    /// Private leaf hash (Poseidon2 of the note commitment).
+    /// Private leaf hash (value-binding: Poseidon2([v_lo,v_hi,0×6,cmt_e])[0..8]).
     pub leaf:     [u8; 32],
     /// Private nullifier key.
     pub nk:       [u8; 32],
@@ -249,21 +290,73 @@ pub struct SpendWitness {
     pub siblings: Vec<[u8; 32]>,
     /// Direction bits: true = current node is right child at this level.
     pub dirs:     Vec<bool>,
+    /// Note value (must match the leaf formula).
+    pub value:    u64,
+    /// First 32 bytes of the SHAKE256 note commitment (source for cmt_e elements).
+    pub cmt_e:    [u8; 32],
+}
+
+fn leaf_e_from_witness(value: u64, cmt_e_bytes: &[u8; 32]) -> [BabyBear; HASH_ELEMS] {
+    use p3_symmetric::Permutation;
+    let cmt_e_bb = bytes_to_elems(cmt_e_bytes);
+    let v_lo = BabyBear::from_u64(value & 0xFFFF_FFFF);
+    let v_hi = BabyBear::from_u64(value >> 32);
+    let mut state = [BabyBear::ZERO; PERM_WIDTH];
+    state[0] = v_lo;
+    state[1] = v_hi;
+    for j in 0..HASH_ELEMS { state[8 + j] = cmt_e_bb[j]; }
+    p3_baby_bear::default_babybear_poseidon2_16().permute_mut(&mut state);
+    core::array::from_fn(|j| state[j])
+}
+
+fn gen_perm_row(
+    input: [BabyBear; PERM_WIDTH],
+    rc: &crate::membership::MembershipRc,
+) -> ([BabyBear; PERM_COLS], [BabyBear; HASH_ELEMS]) {
+    let mut data = [MaybeUninit::<BabyBear>::uninit(); PERM_COLS];
+    {
+        let cols: &mut MaybeUninitCols = (&mut data[..]).borrow_mut();
+        generate_trace_rows_for_perm::<
+            BabyBear, GenericPoseidon2LinearLayersBabyBear,
+            PERM_WIDTH, 7, 1,
+            BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS,
+            BABYBEAR_POSEIDON2_PARTIAL_ROUNDS_16,
+        >(cols, input, rc);
+    }
+    let output: [BabyBear; HASH_ELEMS] = {
+        let cols: &MaybeUninitCols = (&data[..]).borrow();
+        core::array::from_fn(|j| unsafe {
+            cols.ending_full_rounds[BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS - 1]
+                .post[j].assume_init()
+        })
+    };
+    let row_data: [BabyBear; PERM_COLS] =
+        core::array::from_fn(|j| unsafe { data[j].assume_init() });
+    (row_data, output)
 }
 
 impl SpendWitness {
     pub fn into_trace(self) -> RowMajorMatrix<BabyBear> {
         let depth  = self.siblings.len();
-        // depth Merkle rows + at least 1 nullifier row, padded to power of two.
-        let n_rows = (depth + 1).next_power_of_two();
+        // depth Merkle rows + ≥1 nullifier row + 1 vcommit row, padded to pow2.
+        let n_rows = (depth + 2).next_power_of_two();
 
-        let rc     = canonical_rc();
+        let rc = canonical_rc();
         let mut data = vec![BabyBear::ZERO; n_rows * TRACE_WIDTH];
 
-        let leaf_e = bytes_to_elems(&self.leaf);
-        let nk_e   = bytes_to_elems(&self.nk);
+        let cmt_e_bb: [BabyBear; HASH_ELEMS] = bytes_to_elems(&self.cmt_e);
+        let leaf_e = leaf_e_from_witness(self.value, &self.cmt_e);
 
-        // ── Merkle rows (is_merkle = 1) ───────────────────────────────────────
+        // ── Vcommit row input ─────────────────────────────────────────────────
+        let v_lo_bb = BabyBear::from_u64(self.value & 0xFFFF_FFFF);
+        let v_hi_bb = BabyBear::from_u64(self.value >> 32);
+        let mut vc_input = [BabyBear::ZERO; PERM_WIDTH];
+        vc_input[0] = v_lo_bb;
+        vc_input[1] = v_hi_bb;
+        for j in 0..HASH_ELEMS { vc_input[8 + j] = cmt_e_bb[j]; }
+        let (vc_row_data, _vc_out) = gen_perm_row(vc_input, &rc);
+
+        // ── Merkle rows (0..depth) ────────────────────────────────────────────
         let mut current = leaf_e;
         for (i, (sib, &dir)) in self.siblings.iter().zip(self.dirs.iter()).enumerate() {
             let sib_e = bytes_to_elems(sib);
@@ -273,86 +366,76 @@ impl SpendWitness {
             perm_input[..HASH_ELEMS].copy_from_slice(&left_e);
             perm_input[HASH_ELEMS..].copy_from_slice(&right_e);
 
-            let mut perm_data = [MaybeUninit::<BabyBear>::uninit(); PERM_COLS];
-            let perm_cols: &mut MaybeUninitCols = (&mut perm_data[..]).borrow_mut();
-            generate_trace_rows_for_perm::<
-                BabyBear, GenericPoseidon2LinearLayersBabyBear,
-                PERM_WIDTH, 7, 1,
-                BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS,
-                BABYBEAR_POSEIDON2_PARTIAL_ROUNDS_16,
-            >(perm_cols, perm_input, &rc);
-
-            let parent: [BabyBear; HASH_ELEMS] = core::array::from_fn(|j| unsafe {
-                perm_cols.ending_full_rounds[BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS - 1]
-                    .post[j].assume_init()
-            });
+            let (row_data, parent) = gen_perm_row(perm_input, &rc);
 
             let row = i * TRACE_WIDTH;
-            for j in 0..PERM_COLS {
-                data[row + j] = unsafe { perm_data[j].assume_init() };
-            }
+            data[row..row + PERM_COLS].copy_from_slice(&row_data);
             data[row + COL_DIR]       = if dir { BabyBear::ONE } else { BabyBear::ZERO };
             for j in 0..HASH_ELEMS {
                 data[row + COL_LEAF_LO + j] = leaf_e[j];
             }
             data[row + COL_IS_MERKLE] = BabyBear::ONE;
+            for j in 0..HASH_ELEMS {
+                data[row + COL_CMT_E + j] = cmt_e_bb[j];
+            }
 
             current = parent;
         }
 
-        // ── Nullifier rows (is_merkle = 0, rows depth..n-1) ──────────────────
-        // All identical: Poseidon2(nk || leaf) = nullifier.
+        // ── Nullifier rows (depth..n-2) ───────────────────────────────────────
+        let nk_e = bytes_to_elems(&self.nk);
         let mut null_input = [BabyBear::ZERO; PERM_WIDTH];
         null_input[..HASH_ELEMS].copy_from_slice(&nk_e);
         null_input[HASH_ELEMS..].copy_from_slice(&leaf_e);
+        let (null_row_data, _null_out) = gen_perm_row(null_input, &rc);
 
-        let mut null_data = [MaybeUninit::<BabyBear>::uninit(); PERM_COLS];
-        let null_cols: &mut MaybeUninitCols = (&mut null_data[..]).borrow_mut();
-        generate_trace_rows_for_perm::<
-            BabyBear, GenericPoseidon2LinearLayersBabyBear,
-            PERM_WIDTH, 7, 1,
-            BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS,
-            BABYBEAR_POSEIDON2_PARTIAL_ROUNDS_16,
-        >(null_cols, null_input, &rc);
-
-        let null_row: Vec<BabyBear> =
-            (0..PERM_COLS).map(|j| unsafe { null_data[j].assume_init() }).collect();
-
-        for i in depth..n_rows {
+        for i in depth..n_rows - 1 {
             let row = i * TRACE_WIDTH;
-            for j in 0..PERM_COLS {
-                data[row + j] = null_row[j];
-            }
-            // dir = 0, is_merkle = 0 (default ZERO from vec initialization)
-            for j in 0..HASH_ELEMS {
-                data[row + COL_LEAF_LO + j] = leaf_e[j];
-            }
+            data[row..row + PERM_COLS].copy_from_slice(&null_row_data);
+            // dir=0, is_merkle=0 (default ZERO)
+            for j in 0..HASH_ELEMS { data[row + COL_LEAF_LO + j] = leaf_e[j]; }
+            for j in 0..HASH_ELEMS { data[row + COL_CMT_E + j] = cmt_e_bb[j]; }
+        }
+
+        // ── Vcommit row (n-1, last) ───────────────────────────────────────────
+        {
+            let row = (n_rows - 1) * TRACE_WIDTH;
+            data[row..row + PERM_COLS].copy_from_slice(&vc_row_data);
+            // dir=0, is_merkle=0 (default ZERO)
+            for j in 0..HASH_ELEMS { data[row + COL_LEAF_LO + j] = leaf_e[j]; }
+            for j in 0..HASH_ELEMS { data[row + COL_CMT_E + j] = cmt_e_bb[j]; }
         }
 
         RowMajorMatrix::new(data, TRACE_WIDTH)
     }
 }
 
-pub fn public_values(root: &[u8; 32], nullifier: &[u8; 32]) -> Vec<BabyBear> {
+pub fn public_values(root: &[u8; 32], nullifier: &[u8; 32], value: u64) -> Vec<BabyBear> {
+    let v_lo = BabyBear::from_u64(value & 0xFFFF_FFFF);
+    let v_hi = BabyBear::from_u64(value >> 32);
     let mut pv = Vec::with_capacity(NUM_PUBLIC_VALUES);
     pv.extend_from_slice(&bytes_to_elems(root));
     pv.extend_from_slice(&bytes_to_elems(nullifier));
+    pv.push(v_lo);
+    pv.push(v_hi);
     pv
 }
 
-/// Prove Merkle membership and nullifier correctness in one STARK with private leaf.
+/// Prove Merkle membership, nullifier correctness, and value-leaf binding in
+/// one STARK with private leaf.
 ///
-/// Public inputs to the verifier: `root`, `nullifier`.
-/// Private witnesses: `leaf`, `nk`, `siblings`.
+/// Public inputs to the verifier: `root`, `nullifier`, `value`.
+/// Private witnesses: `leaf`, `nk`, `siblings`, `cmt_e`.
 pub fn prove_spend(
-    witness:  SpendWitness,
-    root:     &[u8; 32],
+    witness:   SpendWitness,
+    root:      &[u8; 32],
     nullifier: &[u8; 32],
+    value:     u64,
 ) -> crate::AsteriasProof {
     use crate::config::new_config;
     use p3_uni_stark::prove;
     let depth = witness.siblings.len();
-    let pv    = public_values(root, nullifier);
+    let pv    = public_values(root, nullifier, value);
     let trace = witness.into_trace();
     let air   = SpendAir::new(depth);
     prove(&new_config(), &air, trace, &pv).expect("spend proof")
@@ -360,17 +443,18 @@ pub fn prove_spend(
 
 /// Verify a spend proof.
 ///
-/// The verifier supplies only the on-chain `root` and `nullifier`.
-/// The leaf that was spent remains private.
+/// The verifier supplies the on-chain `root`, `nullifier`, tree `depth`,
+/// and the attested `value`.  The leaf remains private inside the proof.
 pub fn verify_spend(
     proof:     &crate::AsteriasProof,
     root:      &[u8; 32],
     nullifier: &[u8; 32],
     depth:     usize,
+    value:     u64,
 ) -> Result<(), crate::VerificationError> {
     use crate::config::new_config;
     use p3_uni_stark::verify;
-    let pv  = public_values(root, nullifier);
+    let pv  = public_values(root, nullifier, value);
     let air = SpendAir::new(depth);
     verify(&new_config(), &air, proof, &pv)
 }
@@ -386,6 +470,7 @@ mod tests {
     use p3_field::{PrimeCharacteristicRing, PrimeField32};
     use p3_symmetric::{PseudoCompressionFunction, TruncatedPermutation, Permutation};
     use p3_uni_stark::{prove, verify};
+    use asterias_ledger::tree::note_value_leaf;
 
     type Perm     = p3_baby_bear::Poseidon2BabyBear<16>;
     type Compress = TruncatedPermutation<Perm, 2, 8, 16>;
@@ -406,7 +491,6 @@ mod tests {
     }
 
     fn nullifier_hash(nk: &[u8; 32], leaf: &[u8; 32]) -> [u8; 32] {
-        use p3_field::PrimeField32;
         let nk_e   = bytes_to_elems(nk);
         let leaf_e = bytes_to_elems(leaf);
         let mut state = [BabyBear::ZERO; PERM_WIDTH];
@@ -421,8 +505,11 @@ mod tests {
     }
 
     fn make_witness(dir: bool) -> (SpendWitness, [u8; 32], [u8; 32]) {
-        let compress = make_compress();
-        let leaf:    [u8; 32] = { let mut b = [0u8; 32]; b[0] = 1; b };
+        let compress   = make_compress();
+        let value: u64 = 42_000;
+        let cmt:   [u8; 64] = [0x42u8; 64];
+        let cmt_e_src: [u8; 32] = cmt[..32].try_into().unwrap();
+        let leaf = note_value_leaf(value, &cmt);
         let sibling: [u8; 32] = { let mut b = [0u8; 32]; b[0] = 2; b };
         let nk:      [u8; 32] = [0x11u8; 32];
 
@@ -433,15 +520,23 @@ mod tests {
         };
         let nullifier = nullifier_hash(&nk, &leaf);
 
-        let witness = SpendWitness { leaf, nk, siblings: vec![sibling], dirs: vec![dir] };
+        let witness = SpendWitness {
+            leaf,
+            nk,
+            siblings: vec![sibling],
+            dirs:     vec![dir],
+            value,
+            cmt_e:    cmt_e_src,
+        };
         (witness, root, nullifier)
     }
 
     #[test]
     fn constraints_pass_dir_false() {
         let (witness, root, nullifier) = make_witness(false);
+        let value = witness.value;
         let air   = SpendAir::new(1);
-        let pv    = public_values(&root, &nullifier);
+        let pv    = public_values(&root, &nullifier, value);
         let trace = witness.into_trace();
         check_constraints(&air, &trace, &pv);
     }
@@ -449,8 +544,9 @@ mod tests {
     #[test]
     fn constraints_pass_dir_true() {
         let (witness, root, nullifier) = make_witness(true);
+        let value = witness.value;
         let air   = SpendAir::new(1);
-        let pv    = public_values(&root, &nullifier);
+        let pv    = public_values(&root, &nullifier, value);
         let trace = witness.into_trace();
         check_constraints(&air, &trace, &pv);
     }
@@ -458,9 +554,10 @@ mod tests {
     #[test]
     fn wrong_root_fails() {
         let (witness, _root, nullifier) = make_witness(false);
+        let value    = witness.value;
         let bad_root = [0xFFu8; 32];
         let air   = SpendAir::new(1);
-        let pv    = public_values(&bad_root, &nullifier);
+        let pv    = public_values(&bad_root, &nullifier, value);
         let trace = witness.into_trace();
         let report = check_all_constraints(&air, &trace, &pv, Some(1));
         assert!(!report.failures.is_empty(), "wrong root should fail");
@@ -469,19 +566,32 @@ mod tests {
     #[test]
     fn wrong_nullifier_fails() {
         let (witness, root, _nf) = make_witness(false);
+        let value  = witness.value;
         let bad_nf = [0xFFu8; 32];
         let air   = SpendAir::new(1);
-        let pv    = public_values(&root, &bad_nf);
+        let pv    = public_values(&root, &bad_nf, value);
         let trace = witness.into_trace();
         let report = check_all_constraints(&air, &trace, &pv, Some(1));
         assert!(!report.failures.is_empty(), "wrong nullifier should fail");
     }
 
     #[test]
+    fn wrong_value_fails() {
+        let (witness, root, nullifier) = make_witness(false);
+        let bad_value = witness.value + 1;
+        let air   = SpendAir::new(1);
+        let pv    = public_values(&root, &nullifier, bad_value);
+        let trace = witness.into_trace();
+        let report = check_all_constraints(&air, &trace, &pv, Some(1));
+        assert!(!report.failures.is_empty(), "wrong value should fail");
+    }
+
+    #[test]
     fn prove_and_verify_depth1() {
         let (witness, root, nullifier) = make_witness(false);
         let depth = witness.siblings.len();
-        let pv    = public_values(&root, &nullifier);
+        let value = witness.value;
+        let pv    = public_values(&root, &nullifier, value);
         let trace = witness.into_trace();
         let air   = SpendAir::new(depth);
         check_constraints(&air, &trace, &pv);
@@ -492,8 +602,11 @@ mod tests {
 
     #[test]
     fn prove_and_verify_depth2() {
-        let compress = make_compress();
-        let leaf:   [u8; 32] = { let mut b = [0u8; 32]; b[0] = 1; b };
+        let compress   = make_compress();
+        let value: u64 = 99_000;
+        let cmt:   [u8; 64] = [0x11u8; 64];
+        let cmt_e_src: [u8; 32] = cmt[..32].try_into().unwrap();
+        let leaf    = note_value_leaf(value, &cmt);
         let sib0:   [u8; 32] = { let mut b = [0u8; 32]; b[0] = 2; b };
         let nk:     [u8; 32] = [0x22u8; 32];
 
@@ -507,8 +620,10 @@ mod tests {
             nk,
             siblings: vec![sib0, sib1],
             dirs:     vec![false, false],
+            value,
+            cmt_e:    cmt_e_src,
         };
-        let pv  = public_values(&root, &nf);
+        let pv  = public_values(&root, &nf, value);
         let air = SpendAir::new(2);
         check_constraints(&air, &witness.into_trace(), &pv);
 
@@ -516,6 +631,8 @@ mod tests {
             leaf, nk,
             siblings: vec![sib0, sib1],
             dirs:     vec![false, false],
+            value,
+            cmt_e:    cmt_e_src,
         };
         let trace = witness2.into_trace();
         let config = new_config();
@@ -525,11 +642,17 @@ mod tests {
 
     #[test]
     fn leaf_is_private_not_in_public_values() {
-        // The public values vector must NOT contain the leaf.
-        let (_, root, nf) = make_witness(false);
-        let pv = public_values(&root, &nf);
-        // pv contains only root[8] + nullifier[8] = 16 elements.
+        let (witness, root, nf) = make_witness(false);
+        let value = witness.value;
+        let pv    = public_values(&root, &nf, value);
+        // pv contains root[8] + nullifier[8] + v_lo + v_hi = 18 elements.
         assert_eq!(pv.len(), NUM_PUBLIC_VALUES);
-        assert_eq!(pv.len(), 16);
+        assert_eq!(pv.len(), 18);
+        // The leaf (32 bytes) must NOT appear verbatim in pv bytes.
+        let pv_bytes: Vec<u8> = pv.iter()
+            .flat_map(|e| e.as_canonical_u32().to_le_bytes())
+            .collect();
+        let leaf_in_pv = pv_bytes.windows(32).any(|w| w == witness.leaf);
+        assert!(!leaf_in_pv, "leaf must not appear verbatim in public values");
     }
 }

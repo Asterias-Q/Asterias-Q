@@ -22,3 +22,4 @@ postcard         = { workspace = true }
 
 [dev-dependencies]
 asterias-crypto = { workspace = true }
+asterias-ledger = { workspace = true }

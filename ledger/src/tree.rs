@@ -56,6 +56,33 @@ pub fn commitment_to_leaf(c: &[u8; 64]) -> NodeHash {
     combine(&compress, &left, &right)
 }
 
+/// Compute the new value-binding leaf for a note.
+///
+/// leaf = Poseidon2_16([v_lo, v_hi, 0,0,0,0,0,0, cmt_e[0..8]])[0..8]
+///
+/// where:
+///   v_lo    = value & 0xFFFFFFFF  (as BabyBear)
+///   v_hi    = value >> 32          (as BabyBear)
+///   cmt_e   = first 8 BabyBear elements of commitment[0..32]
+///
+/// This binds both the note value and the SHAKE256 commitment opaque hash
+/// to the leaf, so a spend proof can attest to the value in-circuit.
+pub fn note_value_leaf(value: u64, commitment: &[u8; 64]) -> NodeHash {
+    use p3_symmetric::Permutation;
+    let perm = default_babybear_poseidon2_16();
+    let cmt_half: [u8; 32] = commitment[..32].try_into().unwrap();
+    let cmt_e = bytes_to_elems(&cmt_half);
+    let v_lo  = BabyBear::from_u64(value & 0xFFFF_FFFF);
+    let v_hi  = BabyBear::from_u64(value >> 32);
+    let mut state = [BabyBear::ZERO; 16];
+    state[0] = v_lo;
+    state[1] = v_hi;
+    // state[2..8] = ZERO
+    state[8..16].copy_from_slice(&cmt_e);
+    perm.permute_mut(&mut state);
+    elems_to_bytes(state[..8].try_into().unwrap())
+}
+
 // ── hash combine / empty precomputation ─────────────────────────────────────
 
 fn combine(compress: &Compress, left: &NodeHash, right: &NodeHash) -> NodeHash {
@@ -115,6 +142,13 @@ impl MerkleTree {
     /// The commitment is first compressed to a 32-byte Poseidon2 leaf hash.
     pub fn insert(&mut self, commitment: &[u8; 64]) -> u64 {
         let leaf = self.commitment_to_leaf(commitment);
+        self.insert_leaf(&leaf)
+    }
+
+    /// Insert a note by value + commitment using the value-binding leaf formula.
+    /// Returns the leaf index.
+    pub fn insert_note(&mut self, value: u64, commitment: &[u8; 64]) -> u64 {
+        let leaf = note_value_leaf(value, commitment);
         self.insert_leaf(&leaf)
     }
 

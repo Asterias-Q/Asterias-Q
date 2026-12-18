@@ -3,25 +3,23 @@
 // What this verifier checks for every non-coinbase transaction:
 //
 //   1. Proof bytes decode to a valid TransactionProof.
-//   2. The conservation sub-proof verifies against tx.fee.
-//   3. Spend proof count == nullifier count.
-//   4. Each spend proof: leaf ∈ tree(tx.accepted_root) AND
-//      Poseidon2(nk || leaf) == tx.nullifiers[i].
-//      The leaf is PRIVATE — the verifier learns only root + nullifier.
-//   5. Ownership proofs: Poseidon2(sk || rho) == oc, verified against
-//      input_owner_commitments and input_rhos from the bundle.
+//   2. Spend proof count == nullifier count.
+//   3. Each spend proof: leaf ∈ tree(tx.accepted_root) AND
+//      Poseidon2(nk || leaf) == tx.nullifiers[i] AND
+//      leaf = Poseidon2([v_lo, v_hi, 0×6, cmt_e])[0..8] where v encodes input value.
+//      The leaf is PRIVATE — the verifier learns only root + nullifier + value.
+//   4. Ownership proofs: Poseidon2(sk || rho) == oc.
+//   5. Arithmetic conservation: Σ(input_values) − Σ(tx.output_values) = tx.fee.
+//      input_values are cryptographically attested by the spend proofs.
 //
-// Privacy improvement over the previous design:
-//   The old verifier checked membership and nullifier proofs separately,
-//   with the leaf hash shared between them as a public value.  Publishing
-//   the leaf revealed exactly which UTXO was being spent.  SpendAir combines
-//   both proofs with the leaf as a private witness, so the chain verifier
-//   no longer learns the leaf.
+// Privacy improvement:
+//   The chain verifier no longer learns the leaf (which identified the UTXO).
+//   Conservation is enforced arithmetically using values attested by the spend
+//   proofs rather than by a floating STARK proof that had no binding to the tree.
 
 use asterias_consensus::verification::{TransactionVerifier, VerifyError};
 use asterias_ledger::transaction::Transaction;
 use asterias_proofs::{
-    conservation::verify_conservation,
     ownership::verify_ownership_public,
     spend::verify_spend,
 };
@@ -48,11 +46,7 @@ impl TransactionVerifier for WalletVerifier {
         let bundle = TransactionProof::decode(&tx.proof)
             .map_err(|_| VerifyError::ProofDecode)?;
 
-        // ── 2. Conservation proof ─────────────────────────────────────────────
-        verify_conservation(&bundle.conservation_proof, tx.fee)
-            .map_err(|_| VerifyError::Conservation)?;
-
-        // ── 3. Proof count consistency ────────────────────────────────────────
+        // ── 2. Proof count consistency ────────────────────────────────────────
         let n = tx.nullifiers.len();
         let s = bundle.spend_proofs.len();
         if s != n {
@@ -70,21 +64,28 @@ impl TransactionVerifier for WalletVerifier {
                 got:      o,
             });
         }
+        if bundle.input_values.len() != n {
+            return Err(VerifyError::WrongProofCount {
+                kind:     "input_values",
+                expected: n,
+                got:      bundle.input_values.len(),
+            });
+        }
 
-        // ── 4. Spend proofs (membership + nullifier, private leaf) ────────────
-        // Each proof shows leaf ∈ tree(accepted_root) AND Poseidon2(nk||leaf) = nullifier.
-        // The chain verifier supplies only the public values (root + nullifier);
-        // the leaf stays private inside the proof.
+        // ── 3. Spend proofs (membership + nullifier + value, private leaf) ─────
+        // Each proof cryptographically attests to the input value via the new
+        // value-binding leaf formula.
         for i in 0..n {
             verify_spend(
                 &bundle.spend_proofs[i],
                 &tx.accepted_root,
                 &tx.nullifiers[i],
                 bundle.spend_tree_depth,
+                bundle.input_values[i],
             ).map_err(|_| VerifyError::MembershipProof { index: i })?;
         }
 
-        // ── 5. Ownership proofs ───────────────────────────────────────────────
+        // ── 4. Ownership proofs ───────────────────────────────────────────────
         if bundle.input_owner_commitments.len() != n || bundle.input_rhos.len() != n {
             return Err(VerifyError::WrongProofCount {
                 kind:     "ownership_data",
@@ -98,6 +99,16 @@ impl TransactionVerifier for WalletVerifier {
                 &bundle.input_owner_commitments[i],
                 &bundle.input_rhos[i],
             ).map_err(|_| VerifyError::OwnershipProof { index: i })?;
+        }
+
+        // ── 5. Arithmetic conservation check ─────────────────────────────────
+        // input_values are cryptographically attested by spend proofs (step 3).
+        // output_values are stored plaintext in the transaction (on-chain).
+        let input_sum: u128 = bundle.input_values.iter().map(|&v| v as u128).sum();
+        let output_sum: u128 = tx.output_values.iter().map(|&v| v as u128).sum();
+        let fee: u128 = tx.fee as u128;
+        if input_sum.checked_sub(output_sum) != Some(fee) {
+            return Err(VerifyError::Conservation);
         }
 
         Ok(())
@@ -125,15 +136,16 @@ mod tests {
         let owner = note::owner_commitment(&sk, &rho);
         let n     = Note::new(value, owner, rho, [0u8; 32]);
         let mut tree = MerkleTree::new();
-        let idx = tree.insert(&n.commitment().0);
+        let idx = tree.insert_note(n.value, &n.commitment().0);
         let mp  = tree.prove(idx).unwrap();
         SpendInfo { note: n, spend_key: sk, nullifier_key: nk, merkle_proof: mp }
     }
 
     fn real_tx(sk: [u8; 32], rho: [u8; 32], value: u64, fee: u64) -> Transaction {
-        let si     = make_spend_info(sk, rho, value);
-        let bundle = prove_transaction(&[si.clone()], &[value - fee], fee);
-        build_transaction(&[si], vec![[0xBBu8; 64]], vec![dummy_enc()], bundle, fee)
+        let si            = make_spend_info(sk, rho, value);
+        let output_values = vec![value - fee];
+        let bundle        = prove_transaction(&[si.clone()], &output_values, fee);
+        build_transaction(&[si], vec![[0xBBu8; 64]], vec![dummy_enc()], bundle, output_values, fee)
     }
 
     #[test]
@@ -196,8 +208,9 @@ mod tests {
     #[test]
     fn wrong_owner_commitment_fails() {
         let si     = make_spend_info([0x11u8; 32], [0x22u8; 32], 1000);
-        let bundle = prove_transaction(&[si.clone()], &[999], 1);
-        let tx     = build_transaction(&[si], vec![[0xBBu8; 64]], vec![dummy_enc()], bundle, 1);
+        let output_values = vec![999u64];
+        let bundle = prove_transaction(&[si.clone()], &output_values, 1);
+        let tx     = build_transaction(&[si], vec![[0xBBu8; 64]], vec![dummy_enc()], bundle, output_values, 1);
 
         let mut b = TransactionProof::decode(&tx.proof).unwrap();
         b.input_owner_commitments[0][0] ^= 0xFF;
@@ -222,8 +235,8 @@ mod tests {
         let nk_a = [0xA0u8; 32]; let nk_b = [0xB0u8; 32];
 
         let mut tree = MerkleTree::new();
-        let idx_a = tree.insert(&note_a.commitment().0);
-        let idx_b = tree.insert(&note_b.commitment().0);
+        let idx_a = tree.insert_note(note_a.value, &note_a.commitment().0);
+        let idx_b = tree.insert_note(note_b.value, &note_b.commitment().0);
         let mp_a = tree.prove(idx_a).unwrap();
         let mp_b = tree.prove(idx_b).unwrap();
 
@@ -231,10 +244,11 @@ mod tests {
             SpendInfo { note: note_a, spend_key: sk_a, nullifier_key: nk_a, merkle_proof: mp_a },
             SpendInfo { note: note_b, spend_key: sk_b, nullifier_key: nk_b, merkle_proof: mp_b },
         ];
-        let bundle = prove_transaction(&inputs, &[500, 450], 50);
+        let output_values = vec![500u64, 450u64];
+        let bundle = prove_transaction(&inputs, &output_values, 50);
         let tx = build_transaction(
             &inputs, vec![[0xC0u8; 64], [0xC1u8; 64]],
-            vec![dummy_enc(), dummy_enc()], bundle, 50,
+            vec![dummy_enc(), dummy_enc()], bundle, output_values, 50,
         );
         WalletVerifier.verify(&tx).expect("two-input tx should pass WalletVerifier");
     }
