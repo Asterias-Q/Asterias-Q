@@ -58,6 +58,14 @@ async fn main() {
 
     // Parse seed peers.
     let seed_peers = cfg.seed_peers();
+
+    // Pre-populate known_peers with configured seeds so we can share them with others.
+    {
+        let mut n = node.lock().await;
+        for addr in &seed_peers {
+            n.known_peers.insert(*addr);
+        }
+    }
     if seed_peers.is_empty() {
         tracing::info!("seed peers: none (use --peers or remove --no-default-peers)");
     } else {

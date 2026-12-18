@@ -98,28 +98,32 @@ pub enum Outbound {
     Reply(Message),
     /// Broadcast to all currently connected peers.
     Broadcast(Message),
+    /// Dial a newly discovered peer address.
+    Dial(std::net::SocketAddr),
 }
 
 pub struct AsteriasNode {
-    pub chain:      Chain,
-    pub mempool:    Mempool,
-    pub data_dir:   PathBuf,
-    pub miner_seed: Option<[u8; 32]>,
+    pub chain:       Chain,
+    pub mempool:     Mempool,
+    pub data_dir:    PathBuf,
+    pub miner_seed:  Option<[u8; 32]>,
+    pub known_peers: std::collections::HashSet<std::net::SocketAddr>,
 }
 
 impl AsteriasNode {
     #[allow(dead_code)]
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
-            chain:      Chain::new(),
-            mempool:    Mempool::new(),
+            chain:       Chain::new(),
+            mempool:     Mempool::new(),
             data_dir,
-            miner_seed: None,
+            miner_seed:  None,
+            known_peers: Default::default(),
         }
     }
 
     pub fn with_chain(chain: Chain, data_dir: PathBuf, miner_seed: Option<[u8; 32]>) -> Self {
-        Self { chain, mempool: Mempool::new(), data_dir, miner_seed }
+        Self { chain, mempool: Mempool::new(), data_dir, miner_seed, known_peers: Default::default() }
     }
 
     /// Insert a transaction into the mempool.  Returns the tx hash on success.
@@ -309,6 +313,21 @@ impl AsteriasNode {
             }
 
             Message::TxResponse { tx: None } => vec![],
+
+            // ── Peer exchange ────────────────────────────────────────────────
+            Message::GetPeers => {
+                let addrs: Vec<std::net::SocketAddr> =
+                    self.known_peers.iter().take(50).cloned().collect();
+                vec![Outbound::Reply(Message::PeersResponse { addrs })]
+            }
+
+            Message::PeersResponse { addrs } => {
+                addrs
+                    .into_iter()
+                    .filter(|a| self.known_peers.insert(*a))
+                    .map(Outbound::Dial)
+                    .collect()
+            }
         }
     }
 }

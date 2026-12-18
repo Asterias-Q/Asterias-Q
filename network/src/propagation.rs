@@ -205,11 +205,13 @@ impl Node {
 
             Message::TxResponse { tx: None } => vec![],
 
-            // Chain sync messages are handled by the node layer, not propagation.
+            // Chain sync and peer exchange messages are handled by the node layer.
             Message::GetBlocks { .. }
             | Message::BlocksBatch { .. }
             | Message::GetSnapshot
-            | Message::SnapshotResponse { .. } => vec![],
+            | Message::SnapshotResponse { .. }
+            | Message::GetPeers
+            | Message::PeersResponse { .. } => vec![],
         }
     }
 }

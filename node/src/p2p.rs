@@ -55,7 +55,7 @@ pub async fn run_listener(
                 let peer_id  = peer_id_from_addr(&remote);
                 let node_c   = node.clone();
                 let pm_c     = peer_map.clone();
-                tokio::spawn(handle_conn(stream, peer_id, node_c, pm_c));
+                tokio::spawn(handle_conn(stream, remote, peer_id, node_c, pm_c));
             }
             Err(e) => tracing::warn!("accept error: {e}"),
         }
@@ -76,7 +76,7 @@ pub async fn run_dialer(
                 Ok((reader, writer)) => {
                     tracing::info!("connected to seed peer {addr}");
                     let peer_id = peer_id_from_addr(&addr);
-                    run_peer(reader, writer, peer_id, node_c, pm_c).await;
+                    run_peer(reader, writer, peer_id, Some(addr), node_c, pm_c).await;
                 }
                 Err(e) => tracing::warn!("could not connect to {addr}: {e}"),
             }
@@ -86,29 +86,37 @@ pub async fn run_dialer(
 
 async fn handle_conn(
     stream: TcpStream,
+    remote: SocketAddr,
     peer_id: PeerId,
     node: Arc<Mutex<AsteriasNode>>,
     peer_map: PeerMap,
 ) {
     let (reader, writer) = transport::split(stream);
-    run_peer(reader, writer, peer_id, node, peer_map).await;
+    run_peer(reader, writer, peer_id, Some(remote), node, peer_map).await;
 }
 
 async fn run_peer(
     mut reader: FramedReader,
     mut writer: FramedWriter,
     peer_id: PeerId,
+    remote_addr: Option<SocketAddr>,
     node: Arc<Mutex<AsteriasNode>>,
     peer_map: PeerMap,
 ) {
-    // Register outbound channel for this peer.
+    // Register outbound channel for this peer and record their address.
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
-    peer_map.lock().await.insert(peer_id.clone(), tx);
+    {
+        let mut pm = peer_map.lock().await;
+        pm.insert(peer_id.clone(), tx);
+    }
+    if let Some(addr) = remote_addr {
+        node.lock().await.known_peers.insert(addr);
+    }
 
     // Send initial handshake.
     // Fresh nodes (height 0) request the snapshot before anything else so they
     // can skip full block replay.  All nodes follow up with a StatusUpdate so
-    // the peer knows our tip for gossip purposes.
+    // the peer knows our tip for gossip purposes.  Then ask for peer addresses.
     {
         let n = node.lock().await;
         let height   = n.chain.height();
@@ -123,6 +131,11 @@ async fn run_peer(
 
         let status = Message::StatusUpdate { height, tip_hash };
         if writer.send(&status).await.is_err() {
+            peer_map.lock().await.remove(&peer_id);
+            return;
+        }
+
+        if writer.send(&Message::GetPeers).await.is_err() {
             peer_map.lock().await.remove(&peer_id);
             return;
         }
@@ -157,6 +170,24 @@ async fn run_peer(
                             for sender in pm.values() {
                                 let _ = sender.send(m.clone());
                             }
+                        }
+                        Outbound::Dial(addr) => {
+                            const MAX_PEERS: usize = 25;
+                            let pid = peer_id_from_addr(&addr);
+                            if pm.len() >= MAX_PEERS || pm.contains_key(&pid) {
+                                continue;
+                            }
+                            let node_c = node.clone();
+                            let pm_c   = peer_map.clone();
+                            tokio::spawn(async move {
+                                match transport::connect(addr).await {
+                                    Ok((r, w)) => {
+                                        let pid2 = peer_id_from_addr(&addr);
+                                        run_peer(r, w, pid2, Some(addr), node_c, pm_c).await;
+                                    }
+                                    Err(e) => tracing::debug!("peer exchange dial {addr}: {e}"),
+                                }
+                            });
                         }
                     }
                 }

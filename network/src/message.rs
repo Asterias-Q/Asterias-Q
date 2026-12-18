@@ -56,4 +56,10 @@ pub enum Message {
     SnapshotResponse {
         snapshot: StateSnapshot,
     },
+    /// Request the peer's known peer addresses (peer exchange).
+    GetPeers,
+    /// Response: up to 50 known peer addresses.
+    PeersResponse {
+        addrs: Vec<std::net::SocketAddr>,
+    },
 }
