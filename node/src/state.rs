@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use asterias_consensus::{
-    block::{Block, tx_hash},
+    block::{Block, block_reward, coinbase_nullifier, tx_hash},
     block_builder,
     chain::{Chain, ChainError},
     mempool::{Mempool, MempoolError},
@@ -15,6 +15,77 @@ use asterias_ledger::transaction::Transaction;
 use asterias_network::message::Message;
 
 use crate::persist;
+
+/// Build a real coinbase transaction encrypted to the miner's wallet seed.
+///
+/// Derives the full key set from `seed` using the same SHAKE256 KDF as the CLI
+/// wallet, creates a note with the block subsidy, and encrypts it so the wallet
+/// can discover and spend it via `asterias-cli sync`.
+fn make_miner_coinbase_tx(height: u64, seed: &[u8; 32]) -> Transaction {
+    use sha3::{Shake256, digest::{ExtendableOutput, Update, XofReader}};
+    use asterias_crypto::{encrypt::encrypt_for_recipient, kem};
+    use asterias_ledger::{note::{self, Note}, transaction::EncryptedNote};
+
+    let kdf = |domain: &[u8]| -> [u8; 32] {
+        let mut h = Shake256::default();
+        h.update(b"asterias-q:key-derivation:v0:");
+        h.update(domain);
+        h.update(seed);
+        let mut out = [0u8; 32];
+        h.finalize_xof().read(&mut out);
+        out
+    };
+    let sk       = kdf(b"spend-key");
+    let dk_seed  = kdf(b"decapsulation-key");
+    let (_dk, ek) = kem::generate_keypair(&dk_seed);
+    let ek_bytes  = kem::ek_to_bytes(&ek);
+
+    // Deterministic rho and randomness from seed + height so the note is
+    // reproducible (useful for disaster recovery) but unique per block.
+    let mut rho = [0u8; 32];
+    {
+        let mut h = Shake256::default();
+        h.update(b"asterias-q:coinbase-rho:v0");
+        h.update(seed);
+        h.update(&height.to_le_bytes());
+        h.finalize_xof().read(&mut rho);
+    }
+    let mut randomness = [0u8; 32];
+    {
+        let mut h = Shake256::default();
+        h.update(b"asterias-q:coinbase-randomness:v0");
+        h.update(seed);
+        h.update(&height.to_le_bytes());
+        h.finalize_xof().read(&mut randomness);
+    }
+
+    let oc    = note::owner_commitment(&sk, &rho);
+    let value = block_reward(height);
+    let note  = Note::new(value, oc, rho, randomness);
+    let commitment: [u8; 64] = note.commitment().0;
+
+    let aad = {
+        let mut a = Vec::with_capacity(64 + ek_bytes.len());
+        a.extend_from_slice(&commitment);
+        a.extend_from_slice(&ek_bytes);
+        a
+    };
+    let enc = encrypt_for_recipient(&ek, &note.canonical_encode(), &aad)
+        .expect("coinbase note encryption");
+
+    Transaction::new(
+        [0u8; 32],
+        vec![coinbase_nullifier(height)],
+        vec![commitment],
+        vec![EncryptedNote {
+            kem_ciphertext:  enc.kem_ciphertext,
+            nonce:           [0u8; 12],
+            aead_ciphertext: enc.aead_ciphertext,
+        }],
+        vec![],
+        0,
+    ).with_output_values(vec![value])
+}
 
 /// Maximum blocks returned per GetBlocks response.
 /// Sized so a batch of mostly-coinbase blocks stays well under the 4 MiB
@@ -30,23 +101,25 @@ pub enum Outbound {
 }
 
 pub struct AsteriasNode {
-    pub chain:    Chain,
-    pub mempool:  Mempool,
-    pub data_dir: PathBuf,
+    pub chain:      Chain,
+    pub mempool:    Mempool,
+    pub data_dir:   PathBuf,
+    pub miner_seed: Option<[u8; 32]>,
 }
 
 impl AsteriasNode {
     #[allow(dead_code)]
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
-            chain:   Chain::new(),
-            mempool: Mempool::new(),
+            chain:      Chain::new(),
+            mempool:    Mempool::new(),
             data_dir,
+            miner_seed: None,
         }
     }
 
-    pub fn with_chain(chain: Chain, data_dir: PathBuf) -> Self {
-        Self { chain, mempool: Mempool::new(), data_dir }
+    pub fn with_chain(chain: Chain, data_dir: PathBuf, miner_seed: Option<[u8; 32]>) -> Self {
+        Self { chain, mempool: Mempool::new(), data_dir, miner_seed }
     }
 
     /// Insert a transaction into the mempool.  Returns the tx hash on success.
@@ -63,7 +136,13 @@ impl AsteriasNode {
     /// (coinbase-only blocks advance the chain height).
     pub fn build_and_mine(&mut self, max_txs: usize) -> Option<Block> {
         let txs   = self.mempool.select(max_txs);
-        let block = block_builder::build_block(&self.chain, txs, 0);
+        let block = if let Some(seed) = self.miner_seed {
+            let next_height = self.chain.height() + 1;
+            let coinbase    = make_miner_coinbase_tx(next_height, &seed);
+            block_builder::build_block_with_coinbase(&self.chain, coinbase, txs, 0)
+        } else {
+            block_builder::build_block(&self.chain, txs, 0)
+        };
         self.chain.apply_block(block.clone()).ok()?;
         self.mempool.remove_confirmed(&block);
         Some(block)

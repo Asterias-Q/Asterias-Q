@@ -43,6 +43,14 @@ pub struct Config {
     /// Maximum transactions to include per block.
     #[arg(long, default_value_t = 500)]
     pub max_block_txs: usize,
+
+    /// 32-byte hex seed for the mining wallet (optional).
+    ///
+    /// When set, each coinbase note is encrypted to the wallet derived from
+    /// this seed and is spendable by `asterias-cli` using the same seed.
+    /// When omitted, coinbase outputs use a placeholder commitment (devnet default).
+    #[arg(long)]
+    pub miner_seed: Option<String>,
 }
 
 impl Config {

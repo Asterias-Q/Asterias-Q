@@ -60,6 +60,41 @@ pub fn build_block(
     Block { header, transactions: all_txs }
 }
 
+/// Build a candidate block using a caller-supplied coinbase transaction.
+///
+/// Used by the node when a miner key is configured to create a real coinbase note.
+/// The `coinbase` transaction must already be a valid coinbase for `chain.height() + 1`.
+pub fn build_block_with_coinbase(
+    chain:        &Chain,
+    coinbase:     Transaction,
+    transactions: Vec<Transaction>,
+    timestamp:    u64,
+) -> Block {
+    let next_height = chain.height() + 1;
+    let ts = if timestamp == 0 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    } else {
+        timestamp
+    };
+
+    let mut all_txs = vec![coinbase];
+    all_txs.extend(transactions);
+    let tx_root = compute_tx_root(&all_txs);
+
+    let mut header = BlockHeader {
+        version:   BLOCK_VERSION,
+        height:    next_height,
+        prev_hash: chain.tip_hash(),
+        tx_root,
+        timestamp: ts,
+        nonce:     0,
+    };
+    mine(&mut header, chain.difficulty());
+    Block { header, transactions: all_txs }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

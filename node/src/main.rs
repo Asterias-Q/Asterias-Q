@@ -46,7 +46,14 @@ async fn main() {
         .unwrap_or_else(|e| panic!("cannot load chain: {e}"));
     chain.set_verifier(asterias_wallet::chain_verifier::WalletVerifier);
     tracing::info!("ZK proof verifier: WalletVerifier (STARK proofs required)");
-    let node     = Arc::new(Mutex::new(AsteriasNode::with_chain(chain, cfg.data_dir.clone())));
+    let miner_seed: Option<[u8; 32]> = cfg.miner_seed.as_deref().and_then(|s| {
+        let bytes = hex::decode(s).ok()?;
+        bytes.try_into().ok()
+    });
+    if miner_seed.is_some() {
+        tracing::info!("miner seed configured — coinbase notes will be spendable");
+    }
+    let node     = Arc::new(Mutex::new(AsteriasNode::with_chain(chain, cfg.data_dir.clone(), miner_seed)));
     let peer_map = p2p::new_peer_map();
 
     // Parse seed peers.

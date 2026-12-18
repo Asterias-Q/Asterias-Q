@@ -17,6 +17,18 @@ use asterias_ledger::transaction::{EncryptedNote, Transaction};
 
 pub const BLOCK_VERSION: u8 = 0;
 
+/// Base monetary unit: nAQ (nano-AQ). 1 AQ = 1_000_000_000 nAQ.
+pub const INITIAL_REWARD: u64 = 50_000_000_000; // 50 AQ
+pub const HALVING_INTERVAL: u64 = 210_000;       // blocks (~4 years at 1 min/block)
+
+/// Block subsidy at `height`. Halves every HALVING_INTERVAL blocks.
+/// Minimum 1 nAQ (tail emission prevents the network from going feeless).
+pub fn block_reward(height: u64) -> u64 {
+    let halvings = height / HALVING_INTERVAL;
+    if halvings >= 64 { return 1; }
+    (INITIAL_REWARD >> halvings).max(1)
+}
+
 /// Fixed-size block header (committed on-chain).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BlockHeader {
@@ -117,6 +129,7 @@ pub fn is_coinbase(tx: &Transaction, height: u64) -> bool {
     tx.nullifiers.len() == 1
         && tx.nullifiers[0] == coinbase_nullifier(height)
         && !tx.output_commitments.is_empty()
+        && tx.output_values.first().copied().unwrap_or(0) == block_reward(height)
 }
 
 /// Build a minimal coinbase transaction for `height`.
@@ -136,7 +149,7 @@ pub fn make_coinbase_tx(height: u64) -> Transaction {
         }],
         vec![],
         0,
-    )
+    ).with_output_values(vec![block_reward(height)])
 }
 
 /// Build a genesis block (height 0, no transactions, prev_hash = [0;32]).
@@ -188,6 +201,35 @@ mod tests {
         );
         let root = compute_tx_root(&[tx]);
         assert_ne!(root, [0u8; 32]);
+    }
+
+    #[test]
+    fn block_reward_initial() {
+        assert_eq!(block_reward(0), INITIAL_REWARD);
+        assert_eq!(block_reward(HALVING_INTERVAL - 1), INITIAL_REWARD);
+    }
+
+    #[test]
+    fn block_reward_first_halving() {
+        assert_eq!(block_reward(HALVING_INTERVAL), INITIAL_REWARD / 2);
+    }
+
+    #[test]
+    fn block_reward_tail_emission() {
+        assert_eq!(block_reward(u64::MAX), 1);
+    }
+
+    #[test]
+    fn coinbase_has_correct_reward() {
+        let tx = make_coinbase_tx(0);
+        assert_eq!(tx.output_values[0], block_reward(0));
+    }
+
+    #[test]
+    fn coinbase_reward_halves() {
+        let tx_early = make_coinbase_tx(0);
+        let tx_after = make_coinbase_tx(HALVING_INTERVAL);
+        assert_eq!(tx_after.output_values[0], tx_early.output_values[0] / 2);
     }
 
     #[test]
