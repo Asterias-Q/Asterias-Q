@@ -61,9 +61,9 @@ pub fn new_config() -> AsteriasConfig {
         log_final_poly_len:      0,  // FRI terminates at degree 0
         max_log_arity:           1,  // binary folding
         num_queries:             100,
-        batch_proof_of_work_bits:   0,
-        commit_proof_of_work_bits:  0,
-        query_proof_of_work_bits:   0,
+        batch_proof_of_work_bits:   16,
+        commit_proof_of_work_bits:  16,
+        query_proof_of_work_bits:   16,
         mmcs: challenge_mmcs,
     };
 

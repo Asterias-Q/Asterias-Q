@@ -18,13 +18,12 @@
 //
 // ── Public values ─────────────────────────────────────────────────────────────
 //   pv[0..8)   — owner_commitment (Poseidon2 output)
-//   pv[8..16)  — rho              (second half of Poseidon2 input)
+//   rho is a private witness; it is NOT published to the chain.
 //
 // ── Constraints (applied to every row) ───────────────────────────────────────
 //   1. Poseidon2 permutation correctness (21 rounds, x^7 S-box, 1 register)
 //      — max constraint degree = 3; requires log_blowup ≥ 2
-//   2. inputs[8+j] == pv_rho[j]                     for j in 0..8  (rho binding)
-//   3. ending_full_rounds[3].post[j] == pv_owner[j]  for j in 0..8  (output binding)
+//   2. ending_full_rounds[3].post[j] == pv_owner[j]  for j in 0..8  (output binding)
 //
 // No transition constraints — both rows in the 2-row trace are identical.
 // (2 rows is the minimum power-of-two for the FRI protocol.)
@@ -53,9 +52,8 @@ use crate::membership::{bytes_to_elems, HASH_ELEMS, PERM_COLS, PERM_WIDTH};
 
 pub const TRACE_WIDTH: usize = PERM_COLS; // 298 — no direction bit column
 
-pub const NUM_PUBLIC_VALUES: usize = 2 * HASH_ELEMS; // owner_commitment[8] || rho[8]
+pub const NUM_PUBLIC_VALUES: usize = HASH_ELEMS; // owner_commitment[8] only; rho is private
 pub const PV_OWNER_START: usize = 0;
-pub const PV_RHO_START:   usize = HASH_ELEMS;
 
 // ── Round-constants type alias ────────────────────────────────────────────────
 
@@ -194,15 +192,7 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for OwnershipAir {
             }
         }
 
-        // ── 2. Bind rho (inputs[8..16]) to pv_rho ────────────────────────────
-        let pv_rho: [AB::PublicVar; HASH_ELEMS] =
-            core::array::from_fn(|j| builder.public_values()[PV_RHO_START + j]);
-        for j in 0..HASH_ELEMS {
-            let rho_j: AB::Expr = p2.inputs[HASH_ELEMS + j].into();
-            builder.assert_eq(rho_j, pv_rho[j]);
-        }
-
-        // ── 3. Bind output[0..8] to pv_owner_commitment ──────────────────────
+        // ── 2. Bind output[0..8] to pv_owner_commitment ──────────────────────
         let pv_owner: [AB::PublicVar; HASH_ELEMS] =
             core::array::from_fn(|j| builder.public_values()[PV_OWNER_START + j]);
         let last = BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS - 1;
@@ -259,20 +249,18 @@ impl OwnershipWitness {
     }
 }
 
-/// Build the public-values vector `[owner_commitment[8], rho[8]]`.
+/// Build the public-values vector `[owner_commitment[8]]`.
 ///
 /// Uses `default_babybear_poseidon2_16().permute_mut()` — the same function as
 /// `ledger::note::owner_commitment` — so both agree on the hash value.
-/// The `prove_and_verify_ownership` test then validates that `into_trace()`
-/// (which uses `generate_trace_rows_for_perm`) produces a trace consistent with
-/// these public values, verifying cross-method agreement.
+/// rho is a private witness and is NOT included in the public values.
 pub fn public_values(spend_key: &[u8; 32], rho: &[u8; 32]) -> Vec<BabyBear> {
     use p3_baby_bear::default_babybear_poseidon2_16;
     use p3_symmetric::Permutation;
 
-    let perm      = default_babybear_poseidon2_16();
-    let spend_e   = bytes_to_elems(spend_key);
-    let rho_e     = bytes_to_elems(rho);
+    let perm    = default_babybear_poseidon2_16();
+    let spend_e = bytes_to_elems(spend_key);
+    let rho_e   = bytes_to_elems(rho);
 
     let mut state = [BabyBear::ZERO; PERM_WIDTH];
     state[..HASH_ELEMS].copy_from_slice(&spend_e);
@@ -280,11 +268,7 @@ pub fn public_values(spend_key: &[u8; 32], rho: &[u8; 32]) -> Vec<BabyBear> {
     perm.permute_mut(&mut state);
 
     let owner_e: [BabyBear; HASH_ELEMS] = state[..HASH_ELEMS].try_into().unwrap();
-
-    let mut pv = Vec::with_capacity(NUM_PUBLIC_VALUES);
-    pv.extend_from_slice(&owner_e);
-    pv.extend_from_slice(&rho_e);
-    pv
+    owner_e.to_vec()
 }
 
 /// Generate and return a full Plonky3 STARK ownership proof.
@@ -326,22 +310,16 @@ pub fn verify_ownership(
 
 /// Verify an ownership proof without the spend key.
 ///
-/// The chain verifier knows the owner_commitment (from the proof bundle) and
-/// `rho` (also in the bundle), but not the private `spend_key`.  This variant
-/// constructs the expected public values directly from the commitment bytes,
-/// skipping the Poseidon2 recomputation that `verify_ownership` would do.
+/// The chain verifier knows the owner_commitment (from the proof bundle) but
+/// not the private spend_key or rho.  rho is now a private witness; only
+/// owner_commitment appears in the public values.
 pub fn verify_ownership_public(
     proof:            &crate::AsteriasProof,
     owner_commitment: &[u8; 32],
-    rho:              &[u8; 32],
 ) -> Result<(), crate::VerificationError> {
     use crate::config::new_config;
     use p3_uni_stark::verify;
-    let oc_e  = bytes_to_elems(owner_commitment);
-    let rho_e = bytes_to_elems(rho);
-    let mut pv = Vec::with_capacity(NUM_PUBLIC_VALUES);
-    pv.extend_from_slice(&oc_e);
-    pv.extend_from_slice(&rho_e);
+    let pv: Vec<BabyBear> = bytes_to_elems(owner_commitment).to_vec();
     verify(&new_config(), &OwnershipAir::new(), proof, &pv)
 }
 
@@ -369,16 +347,6 @@ mod tests {
         let pv    = public_values(&sk(), &rho());
         // Witness uses a different spend_key — output binding constraint catches this.
         let trace = OwnershipWitness { spend_key: [0xFFu8; 32], rho: rho() }.into_trace();
-        let report = check_all_constraints(&air, &trace, &pv, Some(1));
-        assert!(!report.failures.is_empty(), "expected constraint violation");
-    }
-
-    #[test]
-    fn wrong_rho_fails() {
-        let air   = OwnershipAir::new();
-        let pv    = public_values(&sk(), &rho());
-        // Wrong rho in the witness — rho binding constraint catches this.
-        let trace = OwnershipWitness { spend_key: sk(), rho: [0x01u8; 32] }.into_trace();
         let report = check_all_constraints(&air, &trace, &pv, Some(1));
         assert!(!report.failures.is_empty(), "expected constraint violation");
     }

@@ -86,7 +86,7 @@ impl TransactionVerifier for WalletVerifier {
         }
 
         // ── 4. Ownership proofs ───────────────────────────────────────────────
-        if bundle.input_owner_commitments.len() != n || bundle.input_rhos.len() != n {
+        if bundle.input_owner_commitments.len() != n {
             return Err(VerifyError::WrongProofCount {
                 kind:     "ownership_data",
                 expected: n,
@@ -97,7 +97,6 @@ impl TransactionVerifier for WalletVerifier {
             verify_ownership_public(
                 &bundle.ownership_proofs[i],
                 &bundle.input_owner_commitments[i],
-                &bundle.input_rhos[i],
             ).map_err(|_| VerifyError::OwnershipProof { index: i })?;
         }
 

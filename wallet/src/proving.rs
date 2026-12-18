@@ -80,8 +80,6 @@ pub struct TransactionProof {
     pub ownership_proofs:        Vec<AsteriasProof>,
     /// Owner commitment for each input note (public in ownership AIR).
     pub input_owner_commitments: Vec<[u8; 32]>,
-    /// rho randomness for each input note (public in ownership AIR).
-    pub input_rhos:              Vec<[u8; 32]>,
     /// Input values attested by the corresponding spend proofs.
     /// The chain verifier passes `input_values[i]` to `verify_spend` so that
     /// it can cryptographically confirm the value before doing the arithmetic
@@ -148,14 +146,12 @@ pub fn prove_transaction(
     let input_owner_commitments: Vec<[u8; 32]> = inputs.iter()
         .map(|s| ledger_note::owner_commitment(&s.spend_key, &s.note.rho))
         .collect();
-    let input_rhos: Vec<[u8; 32]> = inputs.iter().map(|s| s.note.rho).collect();
 
     TransactionProof {
         spend_proofs,
         spend_tree_depth: depth,
         ownership_proofs,
         input_owner_commitments,
-        input_rhos,
         input_values,
     }
 }
@@ -184,10 +180,10 @@ pub fn verify_transaction(
             got:      bundle.ownership_proofs.len(),
         });
     }
-    if bundle.input_owner_commitments.len() != n || bundle.input_rhos.len() != n {
+    if bundle.input_owner_commitments.len() != n {
         return Err(TransactionVerifyError::OwnershipDataCount {
             expected: n,
-            got: bundle.input_owner_commitments.len().min(bundle.input_rhos.len()),
+            got: bundle.input_owner_commitments.len(),
         });
     }
 
@@ -216,7 +212,6 @@ pub fn verify_transaction(
         verify_ownership_public(
             &bundle.ownership_proofs[i],
             &bundle.input_owner_commitments[i],
-            &bundle.input_rhos[i],
         ).map_err(|inner| TransactionVerifyError::OwnershipPublic { index: i, inner })?;
     }
 
