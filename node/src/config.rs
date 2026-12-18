@@ -5,7 +5,7 @@ use clap::Parser;
 /// Built-in seed nodes for the Asterias-Q devnet.
 /// Override with --peers or suppress with --no-default-peers.
 pub const DEFAULT_SEEDS: &[&str] = &[
-    "159.223.207.204:7000",
+    "162.243.71.207:7000",
 ];
 
 #[derive(Parser, Debug, Clone)]
