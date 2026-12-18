@@ -156,7 +156,8 @@ async fn cmd_sync(node_url: &str, wallet_path: &Path) -> Result<(), Box<dyn std:
         .get(format!("{node_url}/txs/since/{synced}"))
         .send().await?.bytes().await?;
     let (tip, new_txs): (u64, Vec<asterias_ledger::transaction::Transaction>) =
-        postcard::from_bytes(&txs_body)?;
+        postcard::from_bytes(&txs_body)
+            .map_err(|e| format!("txs/since/{synced}: {e} (body={} bytes)", txs_body.len()))?;
 
     if tip <= synced {
         println!("already synced at height {synced}");
@@ -167,7 +168,8 @@ async fn cmd_sync(node_url: &str, wallet_path: &Path) -> Result<(), Box<dyn std:
 
     // Single request: full leaf list for correct global indices after pruning.
     let leaves_body = client.get(format!("{node_url}/leaves")).send().await?.bytes().await?;
-    let all_leaves: Vec<[u8; 32]> = postcard::from_bytes(&leaves_body)?;
+    let all_leaves: Vec<[u8; 32]> = postcard::from_bytes(&leaves_body)
+        .map_err(|e| format!("leaves: {e} (body={} bytes)", leaves_body.len()))?;
     w.leaf_hashes = all_leaves;
 
     let leaf_index_map: std::collections::HashMap<[u8; 32], u64> = w.leaf_hashes

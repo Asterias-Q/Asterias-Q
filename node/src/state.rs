@@ -18,50 +18,34 @@ use crate::persist;
 
 /// Build a real coinbase transaction encrypted to the miner's wallet seed.
 ///
-/// Derives the full key set from `seed` using the same SHAKE256 KDF as the CLI
-/// wallet, creates a note with the block subsidy, and encrypts it so the wallet
-/// can discover and spend it via `asterias-cli sync`.
+/// Uses the same `MasterSeed` key derivation and 2-step encryption protocol as
+/// the CLI wallet so that `asterias-cli sync` can discover and spend the note.
 fn make_miner_coinbase_tx(height: u64, seed: &[u8; 32]) -> Transaction {
-    use sha3::{Shake256, digest::{ExtendableOutput, Update, XofReader}};
-    use asterias_crypto::{encrypt::encrypt_for_recipient, kem};
+    use rand_core::{OsRng, RngCore};
+    use asterias_crypto::{
+        encrypt::{encapsulate_for_note, derive_note_spend_key, encrypt_note_body, AEAD_NONCE},
+        kem,
+        keys::MasterSeed,
+    };
     use asterias_ledger::{note::{self, Note}, transaction::EncryptedNote};
 
-    let kdf = |domain: &[u8]| -> [u8; 32] {
-        let mut h = Shake256::default();
-        h.update(b"asterias-q:key-derivation:v0:");
-        h.update(domain);
-        h.update(seed);
-        let mut out = [0u8; 32];
-        h.finalize_xof().read(&mut out);
-        out
-    };
-    let sk       = kdf(b"spend-key");
-    let dk_seed  = kdf(b"decapsulation-key");
-    let (_dk, ek) = kem::generate_keypair(&dk_seed);
+    // Key derivation must match the CLI wallet (MasterSeed domains).
+    let master   = MasterSeed::from_bytes(*seed);
+    let kem_seed = master.kem_seed().0;
+    let (_dk, ek) = kem::generate_keypair(&kem_seed);
     let ek_bytes  = kem::ek_to_bytes(&ek);
 
-    // Deterministic rho and randomness from seed + height so the note is
-    // reproducible (useful for disaster recovery) but unique per block.
-    let mut rho = [0u8; 32];
-    {
-        let mut h = Shake256::default();
-        h.update(b"asterias-q:coinbase-rho:v0");
-        h.update(seed);
-        h.update(&height.to_le_bytes());
-        h.finalize_xof().read(&mut rho);
-    }
-    let mut randomness = [0u8; 32];
-    {
-        let mut h = Shake256::default();
-        h.update(b"asterias-q:coinbase-randomness:v0");
-        h.update(seed);
-        h.update(&height.to_le_bytes());
-        h.finalize_xof().read(&mut randomness);
-    }
-
-    let oc    = note::owner_commitment(&sk, &rho);
+    let mut rho        = [0u8; 32]; OsRng.fill_bytes(&mut rho);
+    let mut randomness = [0u8; 32]; OsRng.fill_bytes(&mut randomness);
     let value = block_reward(height);
-    let note  = Note::new(value, oc, rho, randomness);
+
+    // 2-step encryption: encapsulate first to derive note_spend_key, then
+    // build the note (which fixes the commitment), then AEAD-encrypt.
+    // This matches the protocol expected by `scan_transaction` in the wallet.
+    let (kem_ct_bytes, shared_secret) = encapsulate_for_note(&ek);
+    let note_spend_key = derive_note_spend_key(&shared_secret, &rho);
+    let oc         = note::owner_commitment(&note_spend_key, &rho);
+    let note       = Note::new(value, oc, rho, randomness);
     let commitment: [u8; 64] = note.commitment().0;
 
     let aad = {
@@ -70,7 +54,7 @@ fn make_miner_coinbase_tx(height: u64, seed: &[u8; 32]) -> Transaction {
         a.extend_from_slice(&ek_bytes);
         a
     };
-    let enc = encrypt_for_recipient(&ek, &note.canonical_encode(), &aad)
+    let aead_ct = encrypt_note_body(&shared_secret, &note.canonical_encode(), &aad)
         .expect("coinbase note encryption");
 
     Transaction::new(
@@ -78,9 +62,9 @@ fn make_miner_coinbase_tx(height: u64, seed: &[u8; 32]) -> Transaction {
         vec![coinbase_nullifier(height)],
         vec![commitment],
         vec![EncryptedNote {
-            kem_ciphertext:  enc.kem_ciphertext,
-            nonce:           [0u8; 12],
-            aead_ciphertext: enc.aead_ciphertext,
+            kem_ciphertext:  kem_ct_bytes,
+            nonce:           AEAD_NONCE,
+            aead_ciphertext: aead_ct,
         }],
         vec![],
         0,
