@@ -239,9 +239,9 @@ async fn cmd_send(
 
     let (sk, nk, _dk, ek) = w.derive_keys();
 
-    // Decode recipient address (bech32m aq1... or legacy hex).
+    // Decode recipient address (aq:... or legacy hex).
     let recipient_ek = asterias_crypto::address::decode(to_hex)
-        .ok_or("invalid recipient address: expected aq1... or hex-encoded key")?;
+        .ok_or("invalid recipient address: expected aq:... or hex-encoded key")?;
 
     // Select input notes to cover amount + fee.
     let needed = amount + fee;
