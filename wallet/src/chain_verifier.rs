@@ -17,7 +17,7 @@ use asterias_consensus::verification::{TransactionVerifier, VerifyError};
 use asterias_ledger::transaction::Transaction;
 use asterias_proofs::{
     conservation::verify_conservation,
-    ownership::verify_ownership_public,
+    ownership::verify_ownership_nk_public,
     spend::verify_spend,
 };
 
@@ -68,10 +68,17 @@ impl TransactionVerifier for WalletVerifier {
                 got:      bundle.input_values.len(),
             });
         }
+        let n_nk = bundle.nk_bbs.len();
+        if n_nk != n {
+            return Err(VerifyError::WrongProofCount {
+                kind:     "nk_bbs",
+                expected: n,
+                got:      n_nk,
+            });
+        }
 
-        // ── 3. Spend proofs (membership + nullifier + value, private leaf) ─────
-        // Each proof cryptographically attests to the input value via the new
-        // value-binding leaf formula.
+        // ── 3. Spend proofs (membership + nullifier + value + nk, private leaf) ─
+        // Each proof cryptographically attests to the input value and nk_bb.
         for i in 0..n {
             verify_spend(
                 &bundle.spend_proofs[i],
@@ -79,10 +86,11 @@ impl TransactionVerifier for WalletVerifier {
                 &tx.nullifiers[i],
                 bundle.spend_tree_depth,
                 bundle.input_values[i],
+                &bundle.nk_bbs[i],
             ).map_err(|_| VerifyError::MembershipProof { index: i })?;
         }
 
-        // ── 4. Ownership proofs ───────────────────────────────────────────────
+        // ── 4. Ownership proofs (oc + nk linkage) ────────────────────────────
         if bundle.input_owner_commitments.len() != n {
             return Err(VerifyError::WrongProofCount {
                 kind:     "ownership_data",
@@ -91,9 +99,10 @@ impl TransactionVerifier for WalletVerifier {
             });
         }
         for i in 0..n {
-            verify_ownership_public(
+            verify_ownership_nk_public(
                 &bundle.ownership_proofs[i],
                 &bundle.input_owner_commitments[i],
+                &bundle.nk_bbs[i],
             ).map_err(|_| VerifyError::OwnershipProof { index: i })?;
         }
 
@@ -131,13 +140,12 @@ mod tests {
     }
 
     fn make_spend_info(sk: [u8; 32], rho: [u8; 32], value: u64) -> SpendInfo {
-        let nk    = [sk[0] ^ 0xFF; 32];
         let owner = note::owner_commitment(&sk, &rho);
         let n     = Note::new(value, owner, rho, [0u8; 32]);
         let mut tree = MerkleTree::new();
         let idx = tree.insert_note(n.value, &n.commitment().0);
         let mp  = tree.prove(idx).unwrap();
-        SpendInfo { note: n, spend_key: sk, nullifier_key: nk, merkle_proof: mp }
+        SpendInfo { note: n, spend_key: sk, merkle_proof: mp }
     }
 
     fn real_tx(sk: [u8; 32], rho: [u8; 32], value: u64, fee: u64) -> Transaction {
@@ -231,7 +239,6 @@ mod tests {
         let owner_b = note::owner_commitment(&sk_b, &rho_b);
         let note_a = Note::new(600, owner_a, rho_a, [0u8; 32]);
         let note_b = Note::new(400, owner_b, rho_b, [1u8; 32]);
-        let nk_a = [0xA0u8; 32]; let nk_b = [0xB0u8; 32];
 
         let mut tree = MerkleTree::new();
         let idx_a = tree.insert_note(note_a.value, &note_a.commitment().0);
@@ -240,8 +247,8 @@ mod tests {
         let mp_b = tree.prove(idx_b).unwrap();
 
         let inputs = [
-            SpendInfo { note: note_a, spend_key: sk_a, nullifier_key: nk_a, merkle_proof: mp_a },
-            SpendInfo { note: note_b, spend_key: sk_b, nullifier_key: nk_b, merkle_proof: mp_b },
+            SpendInfo { note: note_a, spend_key: sk_a, merkle_proof: mp_a },
+            SpendInfo { note: note_b, spend_key: sk_b, merkle_proof: mp_b },
         ];
         let output_values = vec![500u64, 450u64];
         let bundle = prove_transaction(&inputs, &output_values, 50);

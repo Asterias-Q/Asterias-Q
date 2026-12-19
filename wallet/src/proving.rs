@@ -23,11 +23,14 @@ use serde::{Deserialize, Serialize};
 use asterias_ledger::note::{self as ledger_note, Note};
 use asterias_ledger::transaction::{EncryptedNote, Transaction};
 use asterias_ledger::tree::MerkleProof;
-use asterias_crypto::nullifier as crypto_nullifier;
+use asterias_crypto::{
+    keys::nk_from_note_spend_key,
+    nullifier as crypto_nullifier,
+};
 use asterias_proofs::{
     AsteriasProof, VerificationError,
     conservation::prove_conservation,
-    ownership::{prove_ownership, verify_ownership, verify_ownership_public},
+    ownership::{prove_ownership, verify_ownership, verify_ownership_nk_public},
     spend::{
         prove_spend as proofs_prove_spend,
         verify_spend as proofs_verify_spend,
@@ -55,10 +58,9 @@ pub enum TransactionVerifyError {
 /// Private data the wallet holds for a note it intends to spend.
 #[derive(Clone)]
 pub struct SpendInfo {
-    pub note:          Note,
-    pub spend_key:     [u8; 32],
-    pub nullifier_key: [u8; 32],
-    pub merkle_proof:  MerkleProof,
+    pub note:         Note,
+    pub spend_key:    [u8; 32],
+    pub merkle_proof: MerkleProof,
 }
 
 /// Bundle of STARK proofs for one transaction.
@@ -67,6 +69,10 @@ pub struct SpendInfo {
 /// with the leaf private) and an `OwnershipAir` proof.  A single
 /// `ConservationAir` proof then proves `Σ(output_values) = Σ(input_values) − fee`
 /// without revealing individual output amounts.
+///
+/// `nk_bbs[i]` is the per-note nullifier key commitment published by both
+/// the spend proof and the ownership proof.  The chain verifier checks they
+/// match, closing the nk-sk linkage gap.
 #[derive(Serialize, Deserialize)]
 pub struct TransactionProof {
     /// One unified spend proof per input note.
@@ -78,12 +84,12 @@ pub struct TransactionProof {
     /// Owner commitment for each input note (public in ownership AIR).
     pub input_owner_commitments: Vec<[u8; 32]>,
     /// Input values attested by the corresponding spend proofs.
-    /// The chain verifier passes `input_values[i]` to `verify_spend` to
-    /// cryptographically confirm the value before verifying conservation.
     pub input_values:            Vec<u64>,
     /// Conservation STARK proof: Σ(output_values) = Σ(input_values) − fee.
-    /// Proves output value sum without revealing individual output amounts.
     pub conservation_proof:      AsteriasProof,
+    /// Per-note nullifier key (nk_bb): links spend proof nk to ownership proof sk.
+    /// nk_bbs[i] = Poseidon2(note_spend_key[i] || D_NK)[0..8] as bytes.
+    pub nk_bbs:                  Vec<[u8; 32]>,
 }
 
 /// Error returned when decoding a [`TransactionProof`] from bytes fails.
@@ -118,37 +124,41 @@ pub fn prove_transaction(
     // ── One spend proof + one ownership proof per input, all in parallel ─────
     // Each (spend, ownership) pair is independent so we prove them in a single
     // par_iter to maximise core utilisation on multi-input transactions.
-    let triples: Vec<(AsteriasProof, AsteriasProof, [u8; 32])> = inputs
+    let quads: Vec<(AsteriasProof, AsteriasProof, [u8; 32], [u8; 32])> = inputs
         .par_iter()
         .map(|s| {
+            // Derive per-note nk from the note-specific spend key.
+            let nk         = nk_from_note_spend_key(&s.spend_key);
             let leaf_index = s.merkle_proof.leaf_index;
             let commitment = s.note.commitment().0;
             let cmt_e: [u8; 32] = commitment[..32].try_into().unwrap();
             let witness = SpendWitness {
                 leaf:     s.merkle_proof.leaf,
-                nk:       s.nullifier_key,
+                nk,
                 siblings: s.merkle_proof.siblings.clone(),
                 dirs:     (0..depth).map(|l| (leaf_index >> l) & 1 == 1).collect(),
                 value:    s.note.value,
                 cmt_e,
             };
             let root     = s.merkle_proof.root();
-            let nf_bytes = crypto_nullifier::derive(&s.nullifier_key, &s.merkle_proof.leaf).0;
-            let spend              = proofs_prove_spend(witness, &root, &nf_bytes, s.note.value);
-            let (ownership, _)     = prove_ownership(&s.spend_key, &s.note.rho);
+            let nf_bytes = crypto_nullifier::derive(&nk, &s.merkle_proof.leaf).0;
+            let spend              = proofs_prove_spend(witness, &root, &nf_bytes, s.note.value, &nk);
+            let (ownership, _, _)  = prove_ownership(&s.spend_key, &s.note.rho);
             let oc                 = ledger_note::owner_commitment(&s.spend_key, &s.note.rho);
-            (spend, ownership, oc)
+            (spend, ownership, oc, nk)
         })
         .collect();
 
     let input_values: Vec<u64> = inputs.iter().map(|s| s.note.value).collect();
-    let mut spend_proofs            = Vec::with_capacity(triples.len());
-    let mut ownership_proofs        = Vec::with_capacity(triples.len());
-    let mut input_owner_commitments = Vec::with_capacity(triples.len());
-    for (sp, op, oc) in triples {
+    let mut spend_proofs            = Vec::with_capacity(quads.len());
+    let mut ownership_proofs        = Vec::with_capacity(quads.len());
+    let mut input_owner_commitments = Vec::with_capacity(quads.len());
+    let mut nk_bbs                  = Vec::with_capacity(quads.len());
+    for (sp, op, oc, nk) in quads {
         spend_proofs.push(sp);
         ownership_proofs.push(op);
         input_owner_commitments.push(oc);
+        nk_bbs.push(nk);
     }
 
     // Conservation proof: Σ(output_values) = Σ(input_values) − fee.
@@ -166,6 +176,7 @@ pub fn prove_transaction(
         input_owner_commitments,
         input_values,
         conservation_proof,
+        nk_bbs,
     }
 }
 
@@ -200,10 +211,11 @@ pub fn verify_transaction(
         });
     }
 
-    // ── Spend proofs: membership + nullifier + value with private leaf ─────────
+    // ── Spend proofs: membership + nullifier + value + nk linkage ────────────
     for (i, spend) in inputs.iter().enumerate() {
+        let nk       = nk_from_note_spend_key(&spend.spend_key);
         let root     = spend.merkle_proof.root();
-        let nf_bytes = crypto_nullifier::derive(&spend.nullifier_key, &spend.merkle_proof.leaf).0;
+        let nf_bytes = crypto_nullifier::derive(&nk, &spend.merkle_proof.leaf).0;
         let value    = spend.note.value;
         proofs_verify_spend(
             &bundle.spend_proofs[i],
@@ -211,10 +223,11 @@ pub fn verify_transaction(
             &nf_bytes,
             bundle.spend_tree_depth,
             value,
+            &nk,
         ).map_err(|inner| TransactionVerifyError::Spend { index: i, inner })?;
     }
 
-    // ── Ownership proofs ──────────────────────────────────────────────────────
+    // ── Ownership proofs (private + public) ───────────────────────────────────
     for i in 0..n {
         verify_ownership(
             &bundle.ownership_proofs[i],
@@ -222,9 +235,10 @@ pub fn verify_transaction(
             &inputs[i].note.rho,
         ).map_err(|inner| TransactionVerifyError::Ownership { index: i, inner })?;
 
-        verify_ownership_public(
+        verify_ownership_nk_public(
             &bundle.ownership_proofs[i],
             &bundle.input_owner_commitments[i],
+            &bundle.nk_bbs[i],
         ).map_err(|inner| TransactionVerifyError::OwnershipPublic { index: i, inner })?;
     }
 
@@ -248,7 +262,10 @@ pub fn build_transaction(
 
     let nullifiers: Vec<[u8; 32]> = inputs
         .iter()
-        .map(|s| asterias_crypto::nullifier::derive(&s.nullifier_key, &s.merkle_proof.leaf).0)
+        .map(|s| {
+            let nk = nk_from_note_spend_key(&s.spend_key);
+            asterias_crypto::nullifier::derive(&nk, &s.merkle_proof.leaf).0
+        })
         .collect();
 
     let output_leaf_hashes: Vec<[u8; 32]> = output_commitments
@@ -278,13 +295,12 @@ mod tests {
     fn make_spend(spend_key: [u8; 32], rho: [u8; 32], value: u64, rand: [u8; 32])
         -> (Note, SpendInfo, MerkleTree)
     {
-        let nk     = [spend_key[0] ^ 0xFF; 32];
         let owner  = note::owner_commitment(&spend_key, &rho);
         let note   = Note::new(value, owner, rho, rand);
         let mut tree = MerkleTree::new();
         let idx    = tree.insert_note(note.value, &note.commitment().0);
         let mp     = tree.prove(idx).unwrap();
-        let info   = SpendInfo { note: note.clone(), spend_key, nullifier_key: nk, merkle_proof: mp };
+        let info   = SpendInfo { note: note.clone(), spend_key, merkle_proof: mp };
         (note, info, tree)
     }
 
@@ -303,8 +319,6 @@ mod tests {
         let sk_b = [0xBBu8; 32]; let rho_b = [0x02u8; 32];
         let note_a = Note::new(600, note::owner_commitment(&sk_a, &rho_a), rho_a, [0u8; 32]);
         let note_b = Note::new(400, note::owner_commitment(&sk_b, &rho_b), rho_b, [1u8; 32]);
-        let nk_a = [0xA0u8; 32]; let nk_b = [0xB0u8; 32];
-
         let mut tree = MerkleTree::new();
         let idx_a = tree.insert_note(note_a.value, &note_a.commitment().0);
         let idx_b = tree.insert_note(note_b.value, &note_b.commitment().0);
@@ -312,8 +326,8 @@ mod tests {
         let mp_b = tree.prove(idx_b).unwrap();
 
         let inputs = [
-            SpendInfo { note: note_a, spend_key: sk_a, nullifier_key: nk_a, merkle_proof: mp_a },
-            SpendInfo { note: note_b, spend_key: sk_b, nullifier_key: nk_b, merkle_proof: mp_b },
+            SpendInfo { note: note_a, spend_key: sk_a, merkle_proof: mp_a },
+            SpendInfo { note: note_b, spend_key: sk_b, merkle_proof: mp_b },
         ];
         let txp = prove_transaction(&inputs, &[500, 450], 50);
         assert_eq!(txp.spend_proofs.len(), 2, "two inputs → two spend proofs");
@@ -345,7 +359,6 @@ mod tests {
     fn two_spends_shared_tree() -> ([SpendInfo; 2], [SpendInfo; 2]) {
         let sk_a = [0xAAu8; 32]; let rho_a = [0x01u8; 32];
         let sk_b = [0xBBu8; 32]; let rho_b = [0x02u8; 32];
-        let nk_a = [0xA0u8; 32]; let nk_b = [0xB0u8; 32];
 
         let note_a = Note::new(600, note::owner_commitment(&sk_a, &rho_a), rho_a, [0u8; 32]);
         let note_b = Note::new(400, note::owner_commitment(&sk_b, &rho_b), rho_b, [1u8; 32]);
@@ -357,12 +370,12 @@ mod tests {
         let mp_b  = tree.prove(idx_b).unwrap();
 
         let prove_inputs = [
-            SpendInfo { note: note_a.clone(), spend_key: sk_a, nullifier_key: nk_a, merkle_proof: mp_a.clone() },
-            SpendInfo { note: note_b.clone(), spend_key: sk_b, nullifier_key: nk_b, merkle_proof: mp_b.clone() },
+            SpendInfo { note: note_a.clone(), spend_key: sk_a, merkle_proof: mp_a.clone() },
+            SpendInfo { note: note_b.clone(), spend_key: sk_b, merkle_proof: mp_b.clone() },
         ];
         let verify_inputs = [
-            SpendInfo { note: note_a, spend_key: sk_a, nullifier_key: nk_a, merkle_proof: mp_a },
-            SpendInfo { note: note_b, spend_key: sk_b, nullifier_key: nk_b, merkle_proof: mp_b },
+            SpendInfo { note: note_a, spend_key: sk_a, merkle_proof: mp_a },
+            SpendInfo { note: note_b, spend_key: sk_b, merkle_proof: mp_b },
         ];
         (prove_inputs, verify_inputs)
     }

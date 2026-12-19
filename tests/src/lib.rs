@@ -41,7 +41,6 @@ mod transaction_lifecycle {
         // 1. Derive wallet keys from a master seed.
         let seed          = MasterSeed::from_bytes([0xDE_u8; 32]);
         let spend_key:  [u8; 32] = seed.spend_key().0;
-        let nk:         [u8; 32] = seed.nullifier_key().0;
 
         // 2. Create input note (simulating a received output from a prior block).
         let rho_in    = [0x11u8; 32];
@@ -59,7 +58,7 @@ mod transaction_lifecycle {
 
         // 5. Build SpendInfo (holds all private witness data).
         let inputs = vec![
-            SpendInfo { note: input.clone(), spend_key, nullifier_key: nk, merkle_proof: mp },
+            SpendInfo { note: input.clone(), spend_key, merkle_proof: mp },
         ];
 
         // 6. Prove the transaction (membership + ownership + conservation).
@@ -108,9 +107,7 @@ mod transaction_lifecycle {
         let seed_a = MasterSeed::from_bytes([0xAAu8; 32]);
         let seed_b = MasterSeed::from_bytes([0xBBu8; 32]);
         let sk_a:  [u8; 32] = seed_a.spend_key().0;
-        let nk_a:  [u8; 32] = seed_a.nullifier_key().0;
         let sk_b:  [u8; 32] = seed_b.spend_key().0;
-        let nk_b:  [u8; 32] = seed_b.nullifier_key().0;
 
         let rho_a = [0x01u8; 32];
         let rho_b = [0x02u8; 32];
@@ -124,8 +121,8 @@ mod transaction_lifecycle {
         let mp_b = tree.prove(idx_b).unwrap();
 
         let inputs = vec![
-            SpendInfo { note: note_a, spend_key: sk_a, nullifier_key: nk_a, merkle_proof: mp_a },
-            SpendInfo { note: note_b, spend_key: sk_b, nullifier_key: nk_b, merkle_proof: mp_b },
+            SpendInfo { note: note_a, spend_key: sk_a, merkle_proof: mp_a },
+            SpendInfo { note: note_b, spend_key: sk_b, merkle_proof: mp_b },
         ];
 
         // 600 + 400 − 500 − 450 = 50 fee

@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use asterias_crypto::{
     kem::{Dk, Ek},
+    keys::nk_from_note_spend_key,
     nullifier,
 };
 use asterias_ledger::{note::Note, transaction::Transaction, tree::note_value_leaf};
@@ -53,15 +54,18 @@ impl WalletState {
 }
 
 /// Scan `transactions` (in chain order, genesis first) and return the wallet
-/// state for the holder of `(dk, ek, nullifier_key)`.
+/// state for the holder of `(dk, ek)`.
+///
+/// Nullifiers are derived per-note using the note-specific spend key:
+///   nk_per_note = Poseidon2(note_spend_key || D_NK)[0..8]
+///   nullifier   = Poseidon2(nk_per_note || leaf)[0..8]
 ///
 /// Leaf indices are assigned by counting output commitments from the first
 /// transaction; this matches `LedgerState::apply` insertion order exactly.
 pub fn recover_wallet<'a>(
-    dk:            &Dk,
-    ek:            &Ek,
-    nullifier_key: &[u8; 32],
-    transactions:  impl Iterator<Item = &'a Transaction>,
+    dk:           &Dk,
+    ek:           &Ek,
+    transactions: impl Iterator<Item = &'a Transaction>,
 ) -> WalletState {
     let mut notes: Vec<OwnedNote> = Vec::new();
     let mut spent_on_chain: HashSet<[u8; 32]> = HashSet::new();
@@ -76,10 +80,12 @@ pub fn recover_wallet<'a>(
         // Try to decrypt each output.
         let found = scan_transaction(dk, ek, tx);
         for scanned in found {
-            let commitment = tx.output_commitments[scanned.output_index];
-            let leaf_index = next_leaf + scanned.output_index as u64;
-            let leaf       = note_value_leaf(scanned.note.value, &commitment);
-            let nf         = nullifier::derive(nullifier_key, &leaf);
+            let commitment  = tx.output_commitments[scanned.output_index];
+            let leaf_index  = next_leaf + scanned.output_index as u64;
+            let leaf        = note_value_leaf(scanned.note.value, &commitment);
+            // Derive nk from the note-specific spend key (links to ownership proof).
+            let nk_per_note = nk_from_note_spend_key(&scanned.note_spend_key);
+            let nf          = nullifier::derive(&nk_per_note, &leaf);
             notes.push(OwnedNote {
                 note:       scanned.note,
                 commitment,
@@ -107,9 +113,10 @@ pub fn recover_wallet<'a>(
 mod tests {
     use super::*;
     use asterias_crypto::{
-        encrypt::encrypt_for_recipient,
+        encrypt::{encapsulate_for_note, derive_note_spend_key, encrypt_for_recipient,
+                  encrypt_note_body},
         kem::{self, generate_keypair},
-        keys::MasterSeed,
+        keys::{MasterSeed, nk_from_note_spend_key},
     };
     use asterias_ledger::{
         note::{self, Note},
@@ -137,6 +144,28 @@ mod tests {
             nonce:           [0u8; 12],
             aead_ciphertext: enc.aead_ciphertext,
         }
+    }
+
+    // Like encrypt_note but also returns the note_spend_key so the caller can
+    // compute the matching per-note nullifier without going through scan_transaction.
+    fn encrypt_note_capturing_sk(
+        ek: &kem::Ek,
+        note: &Note,
+        commitment: &[u8; 64],
+    ) -> (LedgerEnc, [u8; 32]) {
+        let ek_b = kem::ek_to_bytes(ek);
+        let mut aad = Vec::with_capacity(64 + ek_b.len());
+        aad.extend_from_slice(commitment);
+        aad.extend_from_slice(&ek_b);
+        let (kem_ct, shared_secret) = encapsulate_for_note(ek);
+        let note_spend_key = derive_note_spend_key(&shared_secret, &note.rho);
+        let aead_ct = encrypt_note_body(&shared_secret, &note.canonical_encode(), &aad).unwrap();
+        let enc = LedgerEnc {
+            kem_ciphertext:  kem_ct,
+            nonce:           [0u8; 12],
+            aead_ciphertext: aead_ct,
+        };
+        (enc, note_spend_key)
     }
 
     fn coinbase_tx(ek: &kem::Ek, note: &Note, dummy_nf: [u8; 32]) -> Transaction {
@@ -175,14 +204,13 @@ mod tests {
     fn recovers_single_unspent_note() {
         let seed  = make_seed(0xAA);
         let sk    = seed.spend_key().0;
-        let nk    = seed.nullifier_key().0;
         let ks    = seed.kem_seed().0;
         let (dk, ek) = generate_keypair(&ks);
         let rho   = [0x11u8; 32];
         let note  = make_note(1_000, sk, rho);
 
         let tx = coinbase_tx(&ek, &note, [0xFFu8; 32]);
-        let state = recover_wallet(&dk, &ek, &nk, [tx].iter());
+        let state = recover_wallet(&dk, &ek, [tx].iter());
 
         assert_eq!(state.notes.len(), 1);
         assert_eq!(state.notes[0].note.value, 1_000);
@@ -195,28 +223,36 @@ mod tests {
     fn marks_spent_note_correctly() {
         let seed  = make_seed(0xAA);
         let sk    = seed.spend_key().0;
-        let nk    = seed.nullifier_key().0;
         let ks    = seed.kem_seed().0;
         let (dk, ek) = generate_keypair(&ks);
         let rho   = [0x11u8; 32];
         let note  = make_note(500, sk, rho);
         let commitment = note.commitment().0;
 
-        // Tx 1: Alice receives note.
-        let tx1 = coinbase_tx(&ek, &note, [0xFFu8; 32]);
+        // Encrypt capturing the note_spend_key so we can derive the matching nullifier.
+        let (enc, note_spend_key) = encrypt_note_capturing_sk(&ek, &note, &commitment);
+        let tx1 = Transaction::new(
+            [0u8; 32],
+            vec![[0xFFu8; 32]],
+            vec![commitment],
+            vec![enc],
+            vec![],
+            0,
+        );
 
-        // Compute nullifier as the spender would (via value-binding leaf formula).
+        // Compute nullifier the same way recover_wallet will (per-note nk via Poseidon2).
         let leaf = asterias_ledger::tree::note_value_leaf(note.value, &commitment);
-        let nf = nullifier::derive(&nk, &leaf);
+        let nk_per_note = nk_from_note_spend_key(&note_spend_key);
+        let nf = nullifier::derive(&nk_per_note, &leaf);
 
-        // Tx 2: Alice spends it (output goes to some other key — doesn't matter here).
+        // Tx 2: Alice spends the note (output goes to some other key).
         let seed2 = make_seed(0xBB);
         let (_, ek2) = generate_keypair(&seed2.kem_seed().0);
         let rho2  = [0x22u8; 32];
         let note2 = make_note(490, seed2.spend_key().0, rho2);
         let tx2   = spend_tx(nf.0, &ek2, &note2);
 
-        let state = recover_wallet(&dk, &ek, &nk, [tx1, tx2].iter());
+        let state = recover_wallet(&dk, &ek, [tx1, tx2].iter());
 
         // Alice sees her original note as spent; nothing else received.
         assert_eq!(state.notes.len(), 1);
@@ -228,7 +264,6 @@ mod tests {
     fn multiple_notes_across_transactions() {
         let seed = make_seed(0xAA);
         let sk   = seed.spend_key().0;
-        let nk   = seed.nullifier_key().0;
         let ks   = seed.kem_seed().0;
         let (dk, ek) = generate_keypair(&ks);
 
@@ -240,7 +275,7 @@ mod tests {
         let tx2 = coinbase_tx(&ek, &note2, [0x02u8; 32]);
         let tx3 = coinbase_tx(&ek, &note3, [0x03u8; 32]);
 
-        let state = recover_wallet(&dk, &ek, &nk, [tx1, tx2, tx3].iter());
+        let state = recover_wallet(&dk, &ek, [tx1, tx2, tx3].iter());
 
         assert_eq!(state.notes.len(), 3);
         // Leaf indices should be 0, 1, 2 (one output per tx).
@@ -254,7 +289,6 @@ mod tests {
     fn leaf_indices_with_multi_output_transactions() {
         let seed = make_seed(0xAA);
         let sk   = seed.spend_key().0;
-        let nk   = seed.nullifier_key().0;
         let ks   = seed.kem_seed().0;
         let (dk, ek) = generate_keypair(&ks);
 
@@ -276,7 +310,7 @@ mod tests {
             0,
         );
 
-        let state = recover_wallet(&dk, &ek, &nk, [tx].iter());
+        let state = recover_wallet(&dk, &ek, [tx].iter());
 
         assert_eq!(state.notes.len(), 2);
         assert_eq!(state.notes[0].leaf_index, 0);
@@ -288,7 +322,6 @@ mod tests {
     fn foreign_transactions_ignored() {
         let seed_alice = make_seed(0xAA);
         let (dk_alice, ek_alice) = generate_keypair(&seed_alice.kem_seed().0);
-        let nk_alice = seed_alice.nullifier_key().0;
 
         let seed_bob = make_seed(0xBB);
         let (_, ek_bob) = generate_keypair(&seed_bob.kem_seed().0);
@@ -297,7 +330,7 @@ mod tests {
         let note_bob = make_note(999, seed_bob.spend_key().0, [0x01u8; 32]);
         let tx = coinbase_tx(&ek_bob, &note_bob, [0xFFu8; 32]);
 
-        let state = recover_wallet(&dk_alice, &ek_alice, &nk_alice, [tx].iter());
+        let state = recover_wallet(&dk_alice, &ek_alice, [tx].iter());
         assert!(state.notes.is_empty());
         assert_eq!(state.balance(), 0);
     }

@@ -92,7 +92,8 @@ pub const PV_V0:              usize = 2 * HASH_ELEMS;         // 16  bits  0-15
 pub const PV_V1:              usize = 2 * HASH_ELEMS + 1;     // 17  bits 16-31
 pub const PV_V2:              usize = 2 * HASH_ELEMS + 2;     // 18  bits 32-47
 pub const PV_V3:              usize = 2 * HASH_ELEMS + 3;     // 19  bits 48-63
-pub const NUM_PUBLIC_VALUES:  usize = 2 * HASH_ELEMS + 4;     // 20
+pub const PV_NK_START:        usize = 2 * HASH_ELEMS + 4;     // 20  nk_bb[0..8]
+pub const NUM_PUBLIC_VALUES:  usize = 3 * HASH_ELEMS + 4;     // 28
 
 // ── AIR struct ────────────────────────────────────────────────────────────────
 
@@ -191,10 +192,17 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for SpendAir {
         // nullifier rows (and Merkle rows, where is_merkle silences it).
         {
             let not_merkle = AB::Expr::ONE - is_merkle_e.clone();
+            let pv_nk: [AB::PublicVar; HASH_ELEMS] =
+                core::array::from_fn(|j| builder.public_values()[PV_NK_START + j]);
             let mut when_t = builder.when_transition();
             for j in 0..HASH_ELEMS {
+                // inputs[0..8] == nk_bb (the nullifier key, published as public value)
+                let nk_j:  AB::Expr = p2.inputs[j].into();
+                when_t.assert_zero(not_merkle.clone() * (nk_j - pv_nk[j].into()));
+                // inputs[8..16] == leaf_lo
                 let inp_j: AB::Expr = p2.inputs[HASH_ELEMS + j].into();
                 when_t.assert_zero(not_merkle.clone() * (inp_j - leaf_lo[j].clone()));
+                // output[0..8] == nullifier
                 when_t.assert_zero(
                     not_merkle.clone() * (parent[j].clone() - pv_null[j].into()),
                 );
@@ -429,7 +437,7 @@ impl SpendWitness {
     }
 }
 
-pub fn public_values(root: &[u8; 32], nullifier: &[u8; 32], value: u64) -> Vec<BabyBear> {
+pub fn public_values(root: &[u8; 32], nullifier: &[u8; 32], value: u64, nk: &[u8; 32]) -> Vec<BabyBear> {
     let v0 = BabyBear::from_u64( value        & 0xFFFF);
     let v1 = BabyBear::from_u64((value >> 16) & 0xFFFF);
     let v2 = BabyBear::from_u64((value >> 32) & 0xFFFF);
@@ -441,24 +449,28 @@ pub fn public_values(root: &[u8; 32], nullifier: &[u8; 32], value: u64) -> Vec<B
     pv.push(v1);
     pv.push(v2);
     pv.push(v3);
+    pv.extend_from_slice(&bytes_to_elems(nk));
     pv
 }
 
 /// Prove Merkle membership, nullifier correctness, and value-leaf binding in
 /// one STARK with private leaf.
 ///
-/// Public inputs to the verifier: `root`, `nullifier`, `value`.
-/// Private witnesses: `leaf`, `nk`, `siblings`, `cmt_e`.
+/// Public inputs to the verifier: `root`, `nullifier`, `value`, `nk`.
+/// `nk` is published so the chain verifier can link this spend proof to the
+/// corresponding ownership proof via the nk_bb consistency check.
+/// Private witnesses: `leaf`, `siblings`, `cmt_e`.
 pub fn prove_spend(
     witness:   SpendWitness,
     root:      &[u8; 32],
     nullifier: &[u8; 32],
     value:     u64,
+    nk:        &[u8; 32],
 ) -> crate::AsteriasProof {
     use crate::config::new_config;
     use p3_uni_stark::prove;
     let depth = witness.siblings.len();
-    let pv    = public_values(root, nullifier, value);
+    let pv    = public_values(root, nullifier, value, nk);
     let trace = witness.into_trace();
     let air   = SpendAir::new(depth);
     prove(&new_config(), &air, trace, &pv).expect("spend proof")
@@ -467,17 +479,18 @@ pub fn prove_spend(
 /// Verify a spend proof.
 ///
 /// The verifier supplies the on-chain `root`, `nullifier`, tree `depth`,
-/// and the attested `value`.  The leaf remains private inside the proof.
+/// the attested `value`, and the published `nk_bb`.  The leaf is private.
 pub fn verify_spend(
     proof:     &crate::AsteriasProof,
     root:      &[u8; 32],
     nullifier: &[u8; 32],
     depth:     usize,
     value:     u64,
+    nk:        &[u8; 32],
 ) -> Result<(), crate::VerificationError> {
     use crate::config::new_config;
     use p3_uni_stark::verify;
-    let pv  = public_values(root, nullifier, value);
+    let pv  = public_values(root, nullifier, value, nk);
     let air = SpendAir::new(depth);
     verify(&new_config(), &air, proof, &pv)
 }
@@ -557,9 +570,10 @@ mod tests {
     #[test]
     fn constraints_pass_dir_false() {
         let (witness, root, nullifier) = make_witness(false);
+        let nk    = witness.nk;
         let value = witness.value;
         let air   = SpendAir::new(1);
-        let pv    = public_values(&root, &nullifier, value);
+        let pv    = public_values(&root, &nullifier, value, &nk);
         let trace = witness.into_trace();
         check_constraints(&air, &trace, &pv);
     }
@@ -567,9 +581,10 @@ mod tests {
     #[test]
     fn constraints_pass_dir_true() {
         let (witness, root, nullifier) = make_witness(true);
+        let nk    = witness.nk;
         let value = witness.value;
         let air   = SpendAir::new(1);
-        let pv    = public_values(&root, &nullifier, value);
+        let pv    = public_values(&root, &nullifier, value, &nk);
         let trace = witness.into_trace();
         check_constraints(&air, &trace, &pv);
     }
@@ -577,10 +592,11 @@ mod tests {
     #[test]
     fn wrong_root_fails() {
         let (witness, _root, nullifier) = make_witness(false);
+        let nk       = witness.nk;
         let value    = witness.value;
         let bad_root = [0xFFu8; 32];
         let air   = SpendAir::new(1);
-        let pv    = public_values(&bad_root, &nullifier, value);
+        let pv    = public_values(&bad_root, &nullifier, value, &nk);
         let trace = witness.into_trace();
         let report = check_all_constraints(&air, &trace, &pv, Some(1));
         assert!(!report.failures.is_empty(), "wrong root should fail");
@@ -589,10 +605,11 @@ mod tests {
     #[test]
     fn wrong_nullifier_fails() {
         let (witness, root, _nf) = make_witness(false);
+        let nk     = witness.nk;
         let value  = witness.value;
         let bad_nf = [0xFFu8; 32];
         let air   = SpendAir::new(1);
-        let pv    = public_values(&root, &bad_nf, value);
+        let pv    = public_values(&root, &bad_nf, value, &nk);
         let trace = witness.into_trace();
         let report = check_all_constraints(&air, &trace, &pv, Some(1));
         assert!(!report.failures.is_empty(), "wrong nullifier should fail");
@@ -601,9 +618,10 @@ mod tests {
     #[test]
     fn wrong_value_fails() {
         let (witness, root, nullifier) = make_witness(false);
+        let nk        = witness.nk;
         let bad_value = witness.value + 1;
         let air   = SpendAir::new(1);
-        let pv    = public_values(&root, &nullifier, bad_value);
+        let pv    = public_values(&root, &nullifier, bad_value, &nk);
         let trace = witness.into_trace();
         let report = check_all_constraints(&air, &trace, &pv, Some(1));
         assert!(!report.failures.is_empty(), "wrong value should fail");
@@ -613,8 +631,9 @@ mod tests {
     fn prove_and_verify_depth1() {
         let (witness, root, nullifier) = make_witness(false);
         let depth = witness.siblings.len();
+        let nk    = witness.nk;
         let value = witness.value;
-        let pv    = public_values(&root, &nullifier, value);
+        let pv    = public_values(&root, &nullifier, value, &nk);
         let trace = witness.into_trace();
         let air   = SpendAir::new(depth);
         check_constraints(&air, &trace, &pv);
@@ -646,7 +665,7 @@ mod tests {
             value,
             cmt_e:    cmt_e_src,
         };
-        let pv  = public_values(&root, &nf, value);
+        let pv  = public_values(&root, &nf, value, &nk);
         let air = SpendAir::new(2);
         check_constraints(&air, &witness.into_trace(), &pv);
 
@@ -666,11 +685,12 @@ mod tests {
     #[test]
     fn leaf_is_private_not_in_public_values() {
         let (witness, root, nf) = make_witness(false);
+        let nk    = witness.nk;
         let value = witness.value;
-        let pv    = public_values(&root, &nf, value);
-        // pv contains root[8] + nullifier[8] + v0 + v1 + v2 + v3 = 20 elements.
+        let pv    = public_values(&root, &nf, value, &nk);
+        // pv contains root[8] + nullifier[8] + v0..v3 + nk_bb[8] = 28 elements.
         assert_eq!(pv.len(), NUM_PUBLIC_VALUES);
-        assert_eq!(pv.len(), 20);
+        assert_eq!(pv.len(), 28);
         // The leaf (32 bytes) must NOT appear verbatim in pv bytes.
         let pv_bytes: Vec<u8> = pv.iter()
             .flat_map(|e| e.as_canonical_u32().to_le_bytes())

@@ -190,7 +190,7 @@ async fn cmd_sync(node_url: &str, wallet_path: &Path) -> Result<(), Box<dyn std:
         .map(|(i, h)| (*h, i as u64))
         .collect();
 
-    let (_, nk, dk, ek) = w.derive_keys();
+    let (_, _, dk, ek) = w.derive_keys();
 
     // Mark notes spent by any nullifier in the new transactions.
     let spent_set: std::collections::HashSet<[u8; 32]> = new_txs.iter()
@@ -203,7 +203,7 @@ async fn cmd_sync(node_url: &str, wallet_path: &Path) -> Result<(), Box<dyn std:
     }
 
     // Scan all new transactions for owned notes.
-    let ws = asterias_wallet::recovery::recover_wallet(&dk, &ek, &nk.0, new_txs.iter());
+    let ws = asterias_wallet::recovery::recover_wallet(&dk, &ek, new_txs.iter());
     for note in &ws.notes {
         let leaf_hash = asterias_ledger::tree::note_value_leaf(note.note.value, &note.commitment);
         let global_idx = match leaf_index_map.get(&leaf_hash) {
@@ -249,7 +249,7 @@ async fn cmd_send(
     cmd_sync(node_url, wallet_path).await?;
     let mut w = load_wallet(wallet_path)?;
 
-    let (sk, nk, _dk, ek) = w.derive_keys();
+    let (sk, _, _dk, ek) = w.derive_keys();
 
     // Decode recipient address (aq:... or legacy hex).
     let recipient_ek = asterias_crypto::address::decode(to_hex)
@@ -278,9 +278,8 @@ async fn cmd_send(
         let mp = tree.prove(n.leaf_index).expect("leaf in tree");
         asterias_wallet::proving::SpendInfo {
             note,
-            spend_key:     n.spend_key,
-            nullifier_key: nk.0,
-            merkle_proof:  mp,
+            spend_key:    n.spend_key,
+            merkle_proof: mp,
         }
     }).collect();
 
@@ -354,7 +353,8 @@ async fn cmd_send(
         asterias_ledger::transaction::Transaction::new(
             accepted_root,
             inputs.iter().map(|s| {
-                asterias_crypto::nullifier::derive(&s.nullifier_key, &s.merkle_proof.leaf).0
+                let nk = asterias_crypto::keys::nk_from_note_spend_key(&s.spend_key);
+                asterias_crypto::nullifier::derive(&nk, &s.merkle_proof.leaf).0
             }).collect(),
             output_commitments,
             encrypted_notes,

@@ -1,33 +1,33 @@
 #![allow(clippy::needless_range_loop)]
-// Ownership proof AIR.
+// Combined key-linkage AIR — proves ownership AND nk derivation share the same sk.
 //
-// Proves: the prover knows a spend_key such that
-//   owner_commitment == Poseidon2BabyBear<16>(spend_key_elems || rho_elems)[0..8]
-// without revealing spend_key.
+// The AIR proves two Poseidon2 permutations in a single proof:
 //
-// SHAKE256 boundary: the note's outer commitment C = SHAKE256(note_data) is
-// on-chain.  owner_commitment is an *internal* field inside the encrypted note,
-// computed with Poseidon2 so it is verifiable in-circuit.
+//   LEFT  half: Poseidon2(spend_key || rho)   = owner_commitment   (oc)
+//   RIGHT half: Poseidon2(spend_key || D_NK)  = nullifier_key_bb   (nk_bb)
 //
-// ── Trace layout (2 rows, each holding one full Poseidon2 permutation) ────────
-//   cols [0..PERM_COLS)  — Poseidon2Cols<16,7,1,4,13> layout
-//     inputs[0..8]       = spend_key (8 BabyBear elements, private)
-//     inputs[8..16]      = rho       (8 BabyBear elements, semi-public)
-//     ending_full_rounds[3].post[0..8] = owner_commitment (hash output)
+// A cross-constraint enforces that BOTH halves use the SAME spend_key.
+// A domain constraint enforces that the right half's second input equals D_NK.
 //
-// TRACE_WIDTH = PERM_COLS = 298 (no direction bit column)
+// This closes the nk-sk linkage gap: a prover who uses a fake nk in a spend
+// proof would need to also supply a fake spend_key that proves oc, but oc is
+// on-chain and tied to the real spend_key.
 //
-// ── Public values ─────────────────────────────────────────────────────────────
-//   pv[0..8)   — owner_commitment (Poseidon2 output)
-//   rho is a private witness; it is NOT published to the chain.
+// ── Trace layout (2 rows, each 596 columns = 2 × PERM_COLS) ──────────────────
+//   cols [0..PERM_COLS)         — left  Poseidon2Cols (sk || rho  → oc)
+//   cols [PERM_COLS..2*PERM_COLS) — right Poseidon2Cols (sk || D_NK → nk_bb)
+//
+// ── Public values (16 BabyBear elements) ─────────────────────────────────────
+//   pv[0..8)   — owner_commitment (left output)
+//   pv[8..16)  — nk_bb            (right output)
 //
 // ── Constraints (applied to every row) ───────────────────────────────────────
-//   1. Poseidon2 permutation correctness (21 rounds, x^7 S-box, 1 register)
-//      — max constraint degree = 3; requires log_blowup ≥ 2
-//   2. ending_full_rounds[3].post[j] == pv_owner[j]  for j in 0..8  (output binding)
-//
-// No transition constraints — both rows in the 2-row trace are identical.
-// (2 rows is the minimum power-of-two for the FRI protocol.)
+//   1a. Left  Poseidon2 permutation correctness
+//   1b. Right Poseidon2 permutation correctness
+//   2.  left.output[0..8]   == pv_oc[0..8]       (output binding)
+//   3.  right.output[0..8]  == pv_nk[0..8]       (output binding)
+//   4.  left.inputs[0..8]   == right.inputs[0..8] (same spend_key)
+//   5.  right.inputs[8..16] == D_NK_bb            (domain enforcement)
 
 use core::borrow::{Borrow, BorrowMut};
 use core::mem::MaybeUninit;
@@ -51,10 +51,10 @@ use crate::membership::{bytes_to_elems, HASH_ELEMS, PERM_COLS, PERM_WIDTH};
 
 // ── Layout constants ──────────────────────────────────────────────────────────
 
-pub const TRACE_WIDTH: usize = PERM_COLS; // 298 — no direction bit column
-
-pub const NUM_PUBLIC_VALUES: usize = HASH_ELEMS; // owner_commitment[8] only; rho is private
-pub const PV_OWNER_START: usize = 0;
+pub const TRACE_WIDTH:        usize = 2 * PERM_COLS; // 596
+pub const NUM_PUBLIC_VALUES:  usize = 2 * HASH_ELEMS; // 16
+pub const PV_OWNER_START:     usize = 0;
+pub const PV_NK_START:        usize = HASH_ELEMS; // 8
 
 // ── Round-constants type alias ────────────────────────────────────────────────
 
@@ -77,11 +77,16 @@ fn canonical_rc() -> OwnershipRc {
 
 pub struct OwnershipAir {
     constants: OwnershipRc,
+    /// D_NK as BabyBear elements — enforced as the right half's second input.
+    d_nk_bb:   [BabyBear; HASH_ELEMS],
 }
 
 impl OwnershipAir {
     pub fn new() -> Self {
-        Self { constants: canonical_rc() }
+        Self {
+            constants: canonical_rc(),
+            d_nk_bb:   bytes_to_elems(&asterias_crypto::keys::D_NK),
+        }
     }
 }
 
@@ -96,7 +101,6 @@ impl<F> BaseAir<F> for OwnershipAir {
 }
 
 // ── Inline Poseidon2 constraint helpers ───────────────────────────────────────
-// Re-implement pub(crate) functions from p3-poseidon2-air.
 
 #[inline]
 fn eval_sbox<AB: AirBuilder>(
@@ -159,18 +163,18 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for OwnershipAir {
         let main  = builder.main();
         let local = main.current_slice();
 
-        // TRACE_WIDTH == PERM_COLS: borrow the entire row as Poseidon2Cols.
-        let p2: &P2Cols<AB::Var> = local.borrow();
+        // Borrow each half of the double-width row as independent Poseidon2Cols.
+        let left_p2:  &P2Cols<AB::Var> = local[..PERM_COLS].borrow();
+        let right_p2: &P2Cols<AB::Var> = local[PERM_COLS..2 * PERM_COLS].borrow();
 
-        // ── 1. Poseidon2 permutation correctness ─────────────────────────────
+        // ── 1a. Left Poseidon2 correctness ───────────────────────────────────
         {
-            let mut state: [AB::Expr; PERM_WIDTH] = p2.inputs.map(|x| x.into());
+            let mut state: [AB::Expr; PERM_WIDTH] = left_p2.inputs.map(|x| x.into());
             GenericPoseidon2LinearLayersBabyBear::external_linear_layer(&mut state);
-
             for r in 0..BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS {
                 eval_full_round(
                     &mut state,
-                    &p2.beginning_full_rounds[r],
+                    &left_p2.beginning_full_rounds[r],
                     &self.constants.beginning_full_round_constants()[r],
                     builder,
                 );
@@ -178,7 +182,7 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for OwnershipAir {
             for r in 0..BABYBEAR_POSEIDON2_PARTIAL_ROUNDS_16 {
                 eval_partial_round(
                     &mut state,
-                    &p2.partial_rounds[r],
+                    &left_p2.partial_rounds[r],
                     &self.constants.partial_round_constants()[r],
                     builder,
                 );
@@ -186,20 +190,76 @@ impl<AB: AirBuilder<F = BabyBear>> Air<AB> for OwnershipAir {
             for r in 0..BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS {
                 eval_full_round(
                     &mut state,
-                    &p2.ending_full_rounds[r],
+                    &left_p2.ending_full_rounds[r],
                     &self.constants.ending_full_round_constants()[r],
                     builder,
                 );
             }
         }
 
-        // ── 2. Bind output[0..8] to pv_owner_commitment ──────────────────────
-        let pv_owner: [AB::PublicVar; HASH_ELEMS] =
-            core::array::from_fn(|j| builder.public_values()[PV_OWNER_START + j]);
+        // ── 1b. Right Poseidon2 correctness ──────────────────────────────────
+        {
+            let mut state: [AB::Expr; PERM_WIDTH] = right_p2.inputs.map(|x| x.into());
+            GenericPoseidon2LinearLayersBabyBear::external_linear_layer(&mut state);
+            for r in 0..BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS {
+                eval_full_round(
+                    &mut state,
+                    &right_p2.beginning_full_rounds[r],
+                    &self.constants.beginning_full_round_constants()[r],
+                    builder,
+                );
+            }
+            for r in 0..BABYBEAR_POSEIDON2_PARTIAL_ROUNDS_16 {
+                eval_partial_round(
+                    &mut state,
+                    &right_p2.partial_rounds[r],
+                    &self.constants.partial_round_constants()[r],
+                    builder,
+                );
+            }
+            for r in 0..BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS {
+                eval_full_round(
+                    &mut state,
+                    &right_p2.ending_full_rounds[r],
+                    &self.constants.ending_full_round_constants()[r],
+                    builder,
+                );
+            }
+        }
+
         let last = BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS - 1;
+
+        // ── 2. Bind left output[0..8] to pv_oc ──────────────────────────────
+        let pv_oc: [AB::PublicVar; HASH_ELEMS] =
+            core::array::from_fn(|j| builder.public_values()[PV_OWNER_START + j]);
         for j in 0..HASH_ELEMS {
-            let out_j: AB::Expr = p2.ending_full_rounds[last].post[j].into();
-            builder.assert_eq(out_j, pv_owner[j]);
+            let out_j: AB::Expr = left_p2.ending_full_rounds[last].post[j].into();
+            builder.assert_eq(out_j, pv_oc[j]);
+        }
+
+        // ── 3. Bind right output[0..8] to pv_nk_bb ──────────────────────────
+        let pv_nk: [AB::PublicVar; HASH_ELEMS] =
+            core::array::from_fn(|j| builder.public_values()[PV_NK_START + j]);
+        for j in 0..HASH_ELEMS {
+            let out_j: AB::Expr = right_p2.ending_full_rounds[last].post[j].into();
+            builder.assert_eq(out_j, pv_nk[j]);
+        }
+
+        // ── 4. Cross-constraint: same spend_key in both halves ───────────────
+        // left.inputs[0..8] == right.inputs[0..8]
+        for j in 0..HASH_ELEMS {
+            builder.assert_eq(
+                left_p2.inputs[j].into(),
+                right_p2.inputs[j].into(),
+            );
+        }
+
+        // ── 5. Domain constraint: right.inputs[8..16] == D_NK_bb ────────────
+        for j in 0..HASH_ELEMS {
+            builder.assert_eq(
+                right_p2.inputs[HASH_ELEMS + j].into(),
+                self.d_nk_bb[j],
+            );
         }
     }
 }
@@ -220,67 +280,88 @@ pub struct OwnershipWitness {
     pub rho:       [u8; 32],
 }
 
+fn gen_perm_data(input: [BabyBear; PERM_WIDTH], rc: &OwnershipRc) -> [BabyBear; PERM_COLS] {
+    let mut data = [MaybeUninit::<BabyBear>::uninit(); PERM_COLS];
+    let cols: &mut MaybeUninitCols = data[..].borrow_mut();
+    generate_trace_rows_for_perm::<
+        BabyBear,
+        GenericPoseidon2LinearLayersBabyBear,
+        PERM_WIDTH,
+        BABYBEAR_S_BOX_DEGREE,
+        1,
+        BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS,
+        BABYBEAR_POSEIDON2_PARTIAL_ROUNDS_16,
+    >(cols, input, rc);
+    core::array::from_fn(|j| unsafe { data[j].assume_init() })
+}
+
 impl OwnershipWitness {
     pub fn into_trace(self) -> RowMajorMatrix<BabyBear> {
-        let spend_key_e = bytes_to_elems(&self.spend_key);
-        let rho_e       = bytes_to_elems(&self.rho);
+        let sk_e   = bytes_to_elems(&self.spend_key);
+        let rho_e  = bytes_to_elems(&self.rho);
+        let dnk_e  = bytes_to_elems(&asterias_crypto::keys::D_NK);
 
-        let mut perm_input = [BabyBear::ZERO; PERM_WIDTH];
-        perm_input[..HASH_ELEMS].copy_from_slice(&spend_key_e);
-        perm_input[HASH_ELEMS..].copy_from_slice(&rho_e);
+        // Left permutation: Poseidon2(sk || rho) → oc
+        let mut left_input = [BabyBear::ZERO; PERM_WIDTH];
+        left_input[..HASH_ELEMS].copy_from_slice(&sk_e);
+        left_input[HASH_ELEMS..].copy_from_slice(&rho_e);
+
+        // Right permutation: Poseidon2(sk || D_NK) → nk_bb
+        let mut right_input = [BabyBear::ZERO; PERM_WIDTH];
+        right_input[..HASH_ELEMS].copy_from_slice(&sk_e);
+        right_input[HASH_ELEMS..].copy_from_slice(&dnk_e);
 
         let rc = canonical_rc();
-        let mut perm_data = [MaybeUninit::<BabyBear>::uninit(); PERM_COLS];
-        let perm_cols: &mut MaybeUninitCols = perm_data[..].borrow_mut();
-        generate_trace_rows_for_perm::<
-            BabyBear,
-            GenericPoseidon2LinearLayersBabyBear,
-            PERM_WIDTH,
-            BABYBEAR_S_BOX_DEGREE,
-            1,
-            BABYBEAR_POSEIDON2_HALF_FULL_ROUNDS,
-            BABYBEAR_POSEIDON2_PARTIAL_ROUNDS_16,
-        >(perm_cols, perm_input, &rc);
+        let left_data  = gen_perm_data(left_input,  &rc);
+        let right_data = gen_perm_data(right_input, &rc);
 
-        // 2-row trace (minimum power-of-two for FRI); second row is a copy.
-        let row: Vec<BabyBear> =
-            (0..PERM_COLS).map(|j| unsafe { perm_data[j].assume_init() }).collect();
+        // Combined row = [left_data | right_data]; repeated twice (FRI minimum).
+        let mut row = Vec::with_capacity(TRACE_WIDTH);
+        row.extend_from_slice(&left_data);
+        row.extend_from_slice(&right_data);
         let data = row.repeat(2);
         RowMajorMatrix::new(data, TRACE_WIDTH)
     }
 }
 
-/// Build the public-values vector `[owner_commitment[8]]`.
+/// Build the public-values vector `[oc[8] || nk_bb[8]]`.
 ///
-/// Uses `default_babybear_poseidon2_16().permute_mut()` — the same function as
-/// `ledger::note::owner_commitment` — so both agree on the hash value.
-/// rho is a private witness and is NOT included in the public values.
+/// oc    = Poseidon2(sk || rho)[0..8]
+/// nk_bb = Poseidon2(sk || D_NK)[0..8]
 pub fn public_values(spend_key: &[u8; 32], rho: &[u8; 32]) -> Vec<BabyBear> {
     use p3_baby_bear::default_babybear_poseidon2_16;
     use p3_symmetric::Permutation;
 
-    let perm    = default_babybear_poseidon2_16();
-    let spend_e = bytes_to_elems(spend_key);
-    let rho_e   = bytes_to_elems(rho);
+    let sk_e  = bytes_to_elems(spend_key);
+    let rho_e = bytes_to_elems(rho);
+    let dnk_e = bytes_to_elems(&asterias_crypto::keys::D_NK);
 
-    let mut state = [BabyBear::ZERO; PERM_WIDTH];
-    state[..HASH_ELEMS].copy_from_slice(&spend_e);
-    state[HASH_ELEMS..].copy_from_slice(&rho_e);
-    perm.permute_mut(&mut state);
+    // Left: oc
+    let mut left = [BabyBear::ZERO; PERM_WIDTH];
+    left[..HASH_ELEMS].copy_from_slice(&sk_e);
+    left[HASH_ELEMS..].copy_from_slice(&rho_e);
+    default_babybear_poseidon2_16().permute_mut(&mut left);
 
-    let owner_e: [BabyBear; HASH_ELEMS] = state[..HASH_ELEMS].try_into().unwrap();
-    owner_e.to_vec()
+    // Right: nk_bb
+    let mut right = [BabyBear::ZERO; PERM_WIDTH];
+    right[..HASH_ELEMS].copy_from_slice(&sk_e);
+    right[HASH_ELEMS..].copy_from_slice(&dnk_e);
+    default_babybear_poseidon2_16().permute_mut(&mut right);
+
+    let mut pv = Vec::with_capacity(NUM_PUBLIC_VALUES);
+    pv.extend_from_slice(&left[..HASH_ELEMS]);
+    pv.extend_from_slice(&right[..HASH_ELEMS]);
+    pv
 }
 
-/// Generate and return a full Plonky3 STARK ownership proof.
+/// Generate and return a combined ownership+nk_bb STARK proof.
 ///
-/// Returns `(proof, owner_commitment_bytes)`.  The 32-byte owner_commitment
-/// is the same value computed by `ledger::note::owner_commitment`.
-/// Panics if the witness is invalid (i.e. prover bug).
+/// Returns `(proof, owner_commitment_bytes, nk_bb_bytes)`.
+/// nk_bb is `Poseidon2(spend_key || D_NK)[0..8]` — the per-note nullifier key.
 pub fn prove_ownership(
     spend_key: &[u8; 32],
     rho:       &[u8; 32],
-) -> (crate::AsteriasProof, [u8; 32]) {
+) -> (crate::AsteriasProof, [u8; 32], [u8; 32]) {
     use crate::config::new_config;
     use p3_field::PrimeField32;
     use p3_uni_stark::prove;
@@ -288,15 +369,16 @@ pub fn prove_ownership(
     let trace = OwnershipWitness { spend_key: *spend_key, rho: *rho }.into_trace();
     let air   = OwnershipAir::new();
     let proof = prove(&new_config(), &air, trace, &pv).expect("ownership proof");
-    // owner_commitment is pv[0..HASH_ELEMS] encoded as u32-LE bytes
-    let mut owner_bytes = [0u8; 32];
-    for (j, e) in pv[PV_OWNER_START..PV_OWNER_START + HASH_ELEMS].iter().enumerate() {
-        owner_bytes[4 * j..4 * j + 4].copy_from_slice(&e.as_canonical_u32().to_le_bytes());
+    let mut oc_bytes  = [0u8; 32];
+    let mut nk_bytes  = [0u8; 32];
+    for j in 0..HASH_ELEMS {
+        oc_bytes[4*j..4*j+4].copy_from_slice(&pv[PV_OWNER_START + j].as_canonical_u32().to_le_bytes());
+        nk_bytes[4*j..4*j+4].copy_from_slice(&pv[PV_NK_START    + j].as_canonical_u32().to_le_bytes());
     }
-    (proof, owner_bytes)
+    (proof, oc_bytes, nk_bytes)
 }
 
-/// Verify an ownership proof.
+/// Verify an ownership proof (private — requires spend_key and rho).
 pub fn verify_ownership(
     proof:     &crate::AsteriasProof,
     spend_key: &[u8; 32],
@@ -311,16 +393,17 @@ pub fn verify_ownership(
 
 /// Verify an ownership proof without the spend key.
 ///
-/// The chain verifier knows the owner_commitment (from the proof bundle) but
-/// not the private spend_key or rho.  rho is now a private witness; only
-/// owner_commitment appears in the public values.
-pub fn verify_ownership_public(
+/// The chain verifier knows oc (from the proof bundle) and nk_bb (from the
+/// linked spend proof). Both are required to reconstruct the full public values.
+pub fn verify_ownership_nk_public(
     proof:            &crate::AsteriasProof,
     owner_commitment: &[u8; 32],
+    nk_bb:            &[u8; 32],
 ) -> Result<(), crate::VerificationError> {
     use crate::config::new_config;
     use p3_uni_stark::verify;
-    let pv: Vec<BabyBear> = bytes_to_elems(owner_commitment).to_vec();
+    let mut pv: Vec<BabyBear> = bytes_to_elems(owner_commitment).to_vec();
+    pv.extend_from_slice(&bytes_to_elems(nk_bb));
     verify(&new_config(), &OwnershipAir::new(), proof, &pv)
 }
 
@@ -339,14 +422,14 @@ mod tests {
         let air   = OwnershipAir::new();
         let pv    = public_values(&sk(), &rho());
         let trace = OwnershipWitness { spend_key: sk(), rho: rho() }.into_trace();
-        check_constraints(&air, &trace, &pv); // panics on failure
+        check_constraints(&air, &trace, &pv);
     }
 
     #[test]
     fn wrong_spend_key_fails() {
         let air   = OwnershipAir::new();
         let pv    = public_values(&sk(), &rho());
-        // Witness uses a different spend_key — output binding constraint catches this.
+        // Wrong spend_key — output binding constraint on left half catches it.
         let trace = OwnershipWitness { spend_key: [0xFFu8; 32], rho: rho() }.into_trace();
         let report = check_all_constraints(&air, &trace, &pv, Some(1));
         assert!(!report.failures.is_empty(), "expected constraint violation");
@@ -354,13 +437,47 @@ mod tests {
 
     #[test]
     fn prove_and_verify_ownership() {
-        // Also validates that generate_trace_rows_for_perm agrees with
-        // default_babybear_poseidon2_16().permute_mut() (used in public_values).
         let config = new_config();
         let air    = OwnershipAir::new();
         let pv     = public_values(&sk(), &rho());
         let trace  = OwnershipWitness { spend_key: sk(), rho: rho() }.into_trace();
         let proof  = prove(&config, &air, trace, &pv).expect("prove failed");
         verify(&config, &air, &proof, &pv).expect("verify failed");
+    }
+
+    #[test]
+    fn prove_ownership_returns_consistent_nk() {
+        let (proof, oc, nk_bb) = prove_ownership(&sk(), &rho());
+        // oc should match ledger's owner_commitment
+        let expected_oc = {
+            use p3_baby_bear::default_babybear_poseidon2_16;
+            use p3_symmetric::Permutation;
+            use p3_field::PrimeField32;
+            let mut state = [p3_baby_bear::BabyBear::ZERO; 16];
+            state[..8].copy_from_slice(&bytes_to_elems(&sk()));
+            state[8..].copy_from_slice(&bytes_to_elems(&rho()));
+            default_babybear_poseidon2_16().permute_mut(&mut state);
+            let mut b = [0u8; 32];
+            for (j, e) in state[..8].iter().enumerate() {
+                b[4*j..4*j+4].copy_from_slice(&e.as_canonical_u32().to_le_bytes());
+            }
+            b
+        };
+        assert_eq!(oc, expected_oc, "oc mismatch");
+        // nk_bb should match nk_from_note_spend_key
+        let expected_nk = asterias_crypto::keys::nk_from_note_spend_key(&sk());
+        assert_eq!(nk_bb, expected_nk, "nk_bb mismatch");
+        // verify_ownership_nk_public should pass
+        verify_ownership_nk_public(&proof, &oc, &nk_bb).expect("public verify failed");
+    }
+
+    #[test]
+    fn wrong_nk_in_public_values_fails() {
+        let (proof, oc, _nk_bb) = prove_ownership(&sk(), &rho());
+        let bad_nk = [0xFFu8; 32];
+        assert!(
+            verify_ownership_nk_public(&proof, &oc, &bad_nk).is_err(),
+            "wrong nk_bb should fail verification",
+        );
     }
 }

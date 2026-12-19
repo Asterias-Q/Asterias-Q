@@ -104,10 +104,9 @@ impl WalletFile {
     #[allow(dead_code)]
     pub fn ingest_block(
         &mut self,
-        txs:  &[Transaction],
-        dk:   &Dk,
-        ek:   &Ek,
-        nk:   &[u8; 32],
+        txs: &[Transaction],
+        dk:  &Dk,
+        ek:  &Ek,
     ) {
         // Collect all new commitments as leaf hashes.
         // Use the precomputed value-binding hash when available; fall back to
@@ -138,7 +137,7 @@ impl WalletFile {
         let base_leaf: u64 = (self.leaf_hashes.len() as u64)
             - txs.iter().map(|tx| tx.output_commitments.len() as u64).sum::<u64>();
 
-        let ws = recover_wallet(dk, ek, nk, txs.iter());
+        let ws = recover_wallet(dk, ek, txs.iter());
         for note in &ws.notes {
             // Adjust leaf_index to global chain offset.
             let global_leaf = base_leaf + note.leaf_index;

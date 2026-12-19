@@ -360,8 +360,8 @@ mod tests {
     // Demonstrate FRI amortisation for ownership proofs.
     #[test]
     fn batch_ownership_smaller_than_two_singles() {
-        let (p0, _) = prove_ownership(&sk0(), &rho0());
-        let (p1, _) = prove_ownership(&sk1(), &rho1());
+        let (p0, _, _) = prove_ownership(&sk0(), &rho0());
+        let (p1, _, _) = prove_ownership(&sk1(), &rho1());
         let single_total = crate::encode_proof(&p0).len() + crate::encode_proof(&p1).len();
 
         let pb = prove_batch_ownership(&sk0(), &rho0(), &sk1(), &rho1());

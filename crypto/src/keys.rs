@@ -1,8 +1,43 @@
+use p3_baby_bear::{BabyBear, default_babybear_poseidon2_16};
+use p3_field::{PrimeCharacteristicRing, PrimeField32};
+use p3_symmetric::Permutation;
 use sha3::{
     digest::{ExtendableOutput, Update, XofReader},
     Shake256,
 };
 use zeroize::Zeroize;
+
+/// Domain separator for per-note nullifier key derivation.
+///
+/// nk = Poseidon2BabyBear<16>(note_spend_key_bb || D_NK_bb)[0..8] as bytes.
+/// All bytes are ASCII (<0x80) so each 4-byte LE chunk is a valid BabyBear element.
+pub const D_NK: [u8; 32] = *b"asterias-q:nk-domain\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+
+/// Derive the per-note nullifier key from a note-spend key using Poseidon2.
+///
+/// nk = Poseidon2BabyBear<16>(nsk_bb || D_NK_bb)[0..8] encoded as 8 × u32-LE bytes.
+/// This binds nk to the note-specific spend key so that ownership and nullifier
+/// derivation can be linked in a combined STARK proof.
+pub fn nk_from_note_spend_key(nsk: &[u8; 32]) -> [u8; 32] {
+    let nsk_e: [BabyBear; 8] = bb8(nsk);
+    let dnk_e: [BabyBear; 8] = bb8(&D_NK);
+    let mut state = [BabyBear::ZERO; 16];
+    state[..8].copy_from_slice(&nsk_e);
+    state[8..].copy_from_slice(&dnk_e);
+    default_babybear_poseidon2_16().permute_mut(&mut state);
+    let mut out = [0u8; 32];
+    for (i, e) in state[..8].iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&e.as_canonical_u32().to_le_bytes());
+    }
+    out
+}
+
+fn bb8(b: &[u8; 32]) -> [BabyBear; 8] {
+    core::array::from_fn(|i| {
+        let chunk: [u8; 4] = b[4 * i..4 * i + 4].try_into().unwrap();
+        BabyBear::from_u64(u32::from_le_bytes(chunk) as u64)
+    })
+}
 
 #[derive(Clone, Zeroize)]
 pub struct MasterSeed([u8; 32]);
