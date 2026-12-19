@@ -4,19 +4,20 @@
 // data and returns a bundle of STARK proofs attached to a Transaction.
 //
 // ── What each sub-proof proves ────────────────────────────────────────────────
-//   spend     — leaf ∈ tree(root)  AND  Poseidon2(nk||leaf) = nullifier
-//               AND  leaf = Poseidon2([v_lo, v_hi, 0×6, cmt_e])[0..8]
-//               LEAF IS PRIVATE; value is a public input to the spend proof.
-//   ownership — Poseidon2(sk || rho)[0..8] == owner_commitment
-//
-// Conservation is proven arithmetically by the chain verifier:
-//   Σ(input_values attested by spend proofs) − Σ(tx.output_values) == fee
+//   spend        — leaf ∈ tree(root)  AND  Poseidon2(nk||leaf) = nullifier
+//                  AND  leaf = Poseidon2([v_limbs, 0×4, cmt_e])[0..8]
+//                  LEAF IS PRIVATE; value is a public input to the spend proof.
+//   ownership    — Poseidon2(sk || rho)[0..8] == owner_commitment
+//   conservation — Σ(output_values) == Σ(input_values) − fee
+//                  Proves value conservation without revealing individual outputs.
 //
 // ── Privacy properties ────────────────────────────────────────────────────────
 //   The leaf hash (which identifies the UTXO being spent) is a private witness
-//   inside SpendAir.  The chain verifier learns only the Merkle root (on-chain),
-//   the nullifier (double-spend prevention), and the note value (conservation).
+//   inside SpendAir.  Output amounts are hidden by the conservation STARK, which
+//   proves only their sum equals the cryptographically attested input sum minus
+//   the fee.  Individual output values never appear on-chain.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use asterias_ledger::note::{self as ledger_note, Note};
@@ -25,6 +26,7 @@ use asterias_ledger::tree::MerkleProof;
 use asterias_crypto::nullifier as crypto_nullifier;
 use asterias_proofs::{
     AsteriasProof, VerificationError,
+    conservation::prove_conservation,
     ownership::{prove_ownership, verify_ownership, verify_ownership_public},
     spend::{
         prove_spend as proofs_prove_spend,
@@ -61,19 +63,13 @@ pub struct SpendInfo {
 
 /// Bundle of STARK proofs for one transaction.
 ///
-/// Each input generates one `SpendAir` proof (combined membership + nullifier +
-/// value commitment, with the leaf kept private).
-/// Conservation is enforced arithmetically by the chain verifier using
-/// `input_values` (attested by spend proofs) and `tx.output_values`.
+/// Each input generates a `SpendAir` proof (membership + nullifier + value,
+/// with the leaf private) and an `OwnershipAir` proof.  A single
+/// `ConservationAir` proof then proves `Σ(output_values) = Σ(input_values) − fee`
+/// without revealing individual output amounts.
 #[derive(Serialize, Deserialize)]
 pub struct TransactionProof {
     /// One unified spend proof per input note.
-    /// Each spend proof proves:
-    ///   1. The leaf is on an authenticated Merkle path to `accepted_root`.
-    ///   2. Poseidon2(nk || leaf) == nullifier.
-    ///   3. leaf == Poseidon2([v_lo, v_hi, 0×6, cmt_e])[0..8].
-    ///
-    /// The leaf is a private witness; the proof reveals root + nullifier + value.
     pub spend_proofs:            Vec<AsteriasProof>,
     /// Depth of the Merkle tree used for all spend proofs in this bundle.
     pub spend_tree_depth:        usize,
@@ -82,10 +78,12 @@ pub struct TransactionProof {
     /// Owner commitment for each input note (public in ownership AIR).
     pub input_owner_commitments: Vec<[u8; 32]>,
     /// Input values attested by the corresponding spend proofs.
-    /// The chain verifier passes `input_values[i]` to `verify_spend` so that
-    /// it can cryptographically confirm the value before doing the arithmetic
-    /// conservation check.
+    /// The chain verifier passes `input_values[i]` to `verify_spend` to
+    /// cryptographically confirm the value before verifying conservation.
     pub input_values:            Vec<u64>,
+    /// Conservation STARK proof: Σ(output_values) = Σ(input_values) − fee.
+    /// Proves output value sum without revealing individual output amounts.
+    pub conservation_proof:      AsteriasProof,
 }
 
 /// Error returned when decoding a [`TransactionProof`] from bytes fails.
@@ -115,38 +113,51 @@ pub fn prove_transaction(
     output_values: &[u64],
     fee:           u64,
 ) -> TransactionProof {
-    let _ = (output_values, fee); // used for conservation arithmetic, stored in tx
     let depth = inputs[0].merkle_proof.siblings.len();
 
-    // ── One spend proof per input (membership + nullifier + value, private leaf)
-    let spend_proofs: Vec<AsteriasProof> = inputs.iter().map(|s| {
-        let leaf_index = s.merkle_proof.leaf_index;
-        let commitment = s.note.commitment().0;
-        let cmt_e: [u8; 32] = commitment[..32].try_into().unwrap();
-        let witness = SpendWitness {
-            leaf:     s.merkle_proof.leaf,
-            nk:       s.nullifier_key,
-            siblings: s.merkle_proof.siblings.clone(),
-            dirs:     (0..depth).map(|l| (leaf_index >> l) & 1 == 1).collect(),
-            value:    s.note.value,
-            cmt_e,
-        };
-        let root     = s.merkle_proof.root();
-        let nf_bytes = crypto_nullifier::derive(&s.nullifier_key, &s.merkle_proof.leaf).0;
-        proofs_prove_spend(witness, &root, &nf_bytes, s.note.value)
-    }).collect();
+    // ── One spend proof + one ownership proof per input, all in parallel ─────
+    // Each (spend, ownership) pair is independent so we prove them in a single
+    // par_iter to maximise core utilisation on multi-input transactions.
+    let triples: Vec<(AsteriasProof, AsteriasProof, [u8; 32])> = inputs
+        .par_iter()
+        .map(|s| {
+            let leaf_index = s.merkle_proof.leaf_index;
+            let commitment = s.note.commitment().0;
+            let cmt_e: [u8; 32] = commitment[..32].try_into().unwrap();
+            let witness = SpendWitness {
+                leaf:     s.merkle_proof.leaf,
+                nk:       s.nullifier_key,
+                siblings: s.merkle_proof.siblings.clone(),
+                dirs:     (0..depth).map(|l| (leaf_index >> l) & 1 == 1).collect(),
+                value:    s.note.value,
+                cmt_e,
+            };
+            let root     = s.merkle_proof.root();
+            let nf_bytes = crypto_nullifier::derive(&s.nullifier_key, &s.merkle_proof.leaf).0;
+            let spend              = proofs_prove_spend(witness, &root, &nf_bytes, s.note.value);
+            let (ownership, _)     = prove_ownership(&s.spend_key, &s.note.rho);
+            let oc                 = ledger_note::owner_commitment(&s.spend_key, &s.note.rho);
+            (spend, ownership, oc)
+        })
+        .collect();
 
     let input_values: Vec<u64> = inputs.iter().map(|s| s.note.value).collect();
+    let mut spend_proofs            = Vec::with_capacity(triples.len());
+    let mut ownership_proofs        = Vec::with_capacity(triples.len());
+    let mut input_owner_commitments = Vec::with_capacity(triples.len());
+    for (sp, op, oc) in triples {
+        spend_proofs.push(sp);
+        ownership_proofs.push(op);
+        input_owner_commitments.push(oc);
+    }
 
-    // ── One ownership proof per input ─────────────────────────────────────────
-    let ownership_proofs: Vec<AsteriasProof> = inputs.iter().map(|s| {
-        let (proof, _) = prove_ownership(&s.spend_key, &s.note.rho);
-        proof
-    }).collect();
-
-    let input_owner_commitments: Vec<[u8; 32]> = inputs.iter()
-        .map(|s| ledger_note::owner_commitment(&s.spend_key, &s.note.rho))
-        .collect();
+    // Conservation proof: Σ(output_values) = Σ(input_values) − fee.
+    // We use ConservationAir with output_values as the "input notes" and
+    // expected_sum as the "fee", which proves Σ(output_values) = expected_sum
+    // without committing individual output amounts to the proof.
+    let input_sum: u64 = input_values.iter().sum();
+    let expected_sum = input_sum - fee; // panics on underflow (wallet bug)
+    let conservation_proof = prove_conservation(output_values, &[], expected_sum);
 
     TransactionProof {
         spend_proofs,
@@ -154,6 +165,7 @@ pub fn prove_transaction(
         ownership_proofs,
         input_owner_commitments,
         input_values,
+        conservation_proof,
     }
 }
 
@@ -220,6 +232,10 @@ pub fn verify_transaction(
 }
 
 /// Assemble a [`Transaction`] from all the wallet-side data.
+///
+/// Computes output leaf hashes (`note_value_leaf(value, cmt)`) from the
+/// provided values and commitments so the node can insert UTXOs without
+/// knowing individual amounts.
 pub fn build_transaction(
     inputs:             &[SpendInfo],
     output_commitments: Vec<[u8; 64]>,
@@ -235,6 +251,12 @@ pub fn build_transaction(
         .map(|s| asterias_crypto::nullifier::derive(&s.nullifier_key, &s.merkle_proof.leaf).0)
         .collect();
 
+    let output_leaf_hashes: Vec<[u8; 32]> = output_commitments
+        .iter()
+        .zip(output_values.iter())
+        .map(|(cmt, &v)| asterias_ledger::tree::note_value_leaf(v, cmt))
+        .collect();
+
     Transaction::new(
         accepted_root,
         nullifiers,
@@ -242,7 +264,7 @@ pub fn build_transaction(
         encrypted_notes,
         bundle.encode(),
         fee,
-    ).with_output_values(output_values)
+    ).with_output_leaf_hashes(output_leaf_hashes)
 }
 
 #[cfg(test)]

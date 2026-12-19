@@ -19,6 +19,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+rayon      = "1"
 sha3       = "0.10"
 base64     = "0.22"
 hex        = "0.4"

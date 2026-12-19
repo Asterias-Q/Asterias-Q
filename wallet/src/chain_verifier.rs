@@ -6,20 +6,17 @@
 //   2. Spend proof count == nullifier count.
 //   3. Each spend proof: leaf ∈ tree(tx.accepted_root) AND
 //      Poseidon2(nk || leaf) == tx.nullifiers[i] AND
-//      leaf = Poseidon2([v_lo, v_hi, 0×6, cmt_e])[0..8] where v encodes input value.
+//      leaf = Poseidon2([v_limbs, 0×4, cmt_e])[0..8] where v encodes input value.
 //      The leaf is PRIVATE — the verifier learns only root + nullifier + value.
 //   4. Ownership proofs: Poseidon2(sk || rho) == oc.
-//   5. Arithmetic conservation: Σ(input_values) − Σ(tx.output_values) = tx.fee.
-//      input_values are cryptographically attested by the spend proofs.
-//
-// Privacy improvement:
-//   The chain verifier no longer learns the leaf (which identified the UTXO).
-//   Conservation is enforced arithmetically using values attested by the spend
-//   proofs rather than by a floating STARK proof that had no binding to the tree.
+//   5. Conservation STARK: Σ(output_values) = Σ(input_values) − fee.
+//      Proves the sum without revealing individual output amounts.
+//      input_values are cryptographically attested by the spend proofs (step 3).
 
 use asterias_consensus::verification::{TransactionVerifier, VerifyError};
 use asterias_ledger::transaction::Transaction;
 use asterias_proofs::{
+    conservation::verify_conservation,
     ownership::verify_ownership_public,
     spend::verify_spend,
 };
@@ -100,15 +97,18 @@ impl TransactionVerifier for WalletVerifier {
             ).map_err(|_| VerifyError::OwnershipProof { index: i })?;
         }
 
-        // ── 5. Arithmetic conservation check ─────────────────────────────────
+        // ── 5. Conservation STARK ─────────────────────────────────────────────
         // input_values are cryptographically attested by spend proofs (step 3).
-        // output_values are stored plaintext in the transaction (on-chain).
+        // The conservation proof proves Σ(output_values) = expected_sum without
+        // revealing individual output amounts.
         let input_sum: u128 = bundle.input_values.iter().map(|&v| v as u128).sum();
-        let output_sum: u128 = tx.output_values.iter().map(|&v| v as u128).sum();
-        let fee: u128 = tx.fee as u128;
-        if input_sum.checked_sub(output_sum) != Some(fee) {
-            return Err(VerifyError::Conservation);
-        }
+        let fee128: u128 = tx.fee as u128;
+        let expected_sum = input_sum
+            .checked_sub(fee128)
+            .and_then(|s| u64::try_from(s).ok())
+            .ok_or(VerifyError::Conservation)?;
+        verify_conservation(&bundle.conservation_proof, expected_sum)
+            .map_err(|_| VerifyError::Conservation)?;
 
         Ok(())
     }

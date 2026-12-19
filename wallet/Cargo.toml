@@ -8,6 +8,7 @@ asterias-consensus = { workspace = true }
 asterias-crypto    = { workspace = true }
 asterias-ledger    = { workspace = true }
 asterias-proofs    = { workspace = true }
+rayon              = { workspace = true }
 thiserror          = { workspace = true }
 serde              = { workspace = true }
 postcard           = { workspace = true }

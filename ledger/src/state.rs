@@ -63,10 +63,10 @@ impl LedgerState {
             }
         }
 
-        // Commit outputs using value-binding leaf formula when values are present.
+        // Commit outputs using precomputed value-binding leaf hashes when available.
         for (i, commitment) in tx.output_commitments.iter().enumerate() {
-            if i < tx.output_values.len() {
-                self.tree.insert_note(tx.output_values[i], commitment);
+            if i < tx.output_leaf_hashes.len() {
+                self.tree.insert_leaf(&tx.output_leaf_hashes[i]);
             } else {
                 self.tree.insert(commitment);
             }

@@ -254,6 +254,7 @@ dependencies = [
  "asterias-ledger",
  "asterias-proofs",
  "postcard",
+ "rayon",
  "serde",
  "thiserror",
 ]

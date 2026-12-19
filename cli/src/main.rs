@@ -345,6 +345,12 @@ async fn cmd_send(
     // Build the transaction.
     let tx = if no_prove {
         // Devnet mode: skip ZK proofs, build a bare transaction.
+        // Leaf hashes are still required so the node can insert UTXOs correctly.
+        let output_leaf_hashes: Vec<[u8; 32]> = output_commitments
+            .iter()
+            .zip(output_values.iter())
+            .map(|(cmt, &v)| asterias_ledger::tree::note_value_leaf(v, cmt))
+            .collect();
         asterias_ledger::transaction::Transaction::new(
             accepted_root,
             inputs.iter().map(|s| {
@@ -354,7 +360,7 @@ async fn cmd_send(
             encrypted_notes,
             vec![],
             fee,
-        ).with_output_values(output_values)
+        ).with_output_leaf_hashes(output_leaf_hashes)
     } else {
         println!("generating ZK proofs (this may take a while)…");
         let bundle = asterias_wallet::proving::prove_transaction(&inputs, &output_values, fee);

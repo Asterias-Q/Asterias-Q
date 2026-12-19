@@ -21,11 +21,13 @@ pub struct Transaction {
     pub proof: Vec<u8>,
     /// Miner fee in base units.
     pub fee: u64,
-    /// Plaintext output values in insertion order (required for conservation linkage).
-    /// Empty on stripped/legacy/devnet transactions; the chain verifier skips
-    /// the arithmetic conservation check for transactions with empty proof bytes.
+    /// Precomputed value-binding leaf hashes for each output note.
+    /// Each entry is `Poseidon2([v_limbs, 0×4, cmt_e[0..8]])[0..8]`, binding
+    /// the output value and commitment without revealing the value on-chain.
+    /// Empty on stripped transactions; the chain verifier skips the STARK
+    /// conservation check when proof bytes are empty.
     #[serde(default)]
-    pub output_values: Vec<u64>,
+    pub output_leaf_hashes: Vec<[u8; 32]>,
 }
 
 /// Recipient-encrypted note payload: ML-KEM ciphertext + AES-256-GCM ciphertext.
@@ -68,13 +70,13 @@ impl Transaction {
             encrypted_notes,
             proof,
             fee,
-            output_values: Vec::new(),
+            output_leaf_hashes: Vec::new(),
         }
     }
 
-    /// Builder-style setter for output values (conservation linkage).
-    pub fn with_output_values(mut self, values: Vec<u64>) -> Self {
-        self.output_values = values;
+    /// Builder-style setter for output leaf hashes (value-binding UTXO insertion).
+    pub fn with_output_leaf_hashes(mut self, hashes: Vec<[u8; 32]>) -> Self {
+        self.output_leaf_hashes = hashes;
         self
     }
 

@@ -12,7 +12,7 @@ use asterias_crypto::{
 };
 use asterias_ledger::{
     transaction::Transaction,
-    tree::{commitment_to_leaf, note_value_leaf},
+    tree::commitment_to_leaf,
 };
 use asterias_wallet::recovery::{OwnedNote, recover_wallet};
 
@@ -109,11 +109,13 @@ impl WalletFile {
         ek:   &Ek,
         nk:   &[u8; 32],
     ) {
-        // Collect all new commitments as leaf hashes using value-binding formula.
+        // Collect all new commitments as leaf hashes.
+        // Use the precomputed value-binding hash when available; fall back to
+        // the raw commitment leaf for stripped/legacy transactions.
         for tx in txs {
             for (i, commitment) in tx.output_commitments.iter().enumerate() {
-                let leaf = if i < tx.output_values.len() {
-                    note_value_leaf(tx.output_values[i], commitment)
+                let leaf = if i < tx.output_leaf_hashes.len() {
+                    tx.output_leaf_hashes[i]
                 } else {
                     commitment_to_leaf(commitment)
                 };

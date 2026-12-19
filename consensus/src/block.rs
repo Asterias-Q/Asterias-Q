@@ -14,6 +14,7 @@ use sha3::{
 };
 
 use asterias_ledger::transaction::{EncryptedNote, Transaction};
+use asterias_ledger::tree::note_value_leaf;
 
 pub const BLOCK_VERSION: u8 = 0;
 
@@ -122,26 +123,29 @@ pub fn coinbase_nullifier(height: u64) -> [u8; 32] {
 /// Return true if `tx` is a structurally valid coinbase for block at `height`.
 ///
 /// A coinbase has exactly one nullifier equal to `coinbase_nullifier(height)`,
-/// and at least one output commitment.  The output value equaling `block_reward(height)`
-/// is enforced by the ZK proof verifier, not at the chain layer (the chain only
-/// sees commitments, not values).
+/// at least one output commitment, and a first output leaf hash that encodes
+/// exactly `block_reward(height)` against the first output commitment.
 pub fn is_coinbase(tx: &Transaction, height: u64) -> bool {
-    tx.nullifiers.len() == 1
-        && tx.nullifiers[0] == coinbase_nullifier(height)
-        && !tx.output_commitments.is_empty()
-        && tx.output_values.first().copied().unwrap_or(0) == block_reward(height)
+    if tx.nullifiers.len() != 1 { return false; }
+    if tx.nullifiers[0] != coinbase_nullifier(height) { return false; }
+    if tx.output_commitments.is_empty() { return false; }
+    let Some(&leaf) = tx.output_leaf_hashes.first() else { return false; };
+    leaf == note_value_leaf(block_reward(height), &tx.output_commitments[0])
 }
 
 /// Build a minimal coinbase transaction for `height`.
 ///
 /// The output commitment is an all-zero placeholder suitable for the devnet and
 /// tests.  A production miner derives a real commitment from their wallet key and
-/// the actual reward note, then provides a ZK proof of the correct output value.
+/// the actual reward note.  The leaf hash encodes the block reward so that
+/// `is_coinbase` can verify the value without reading a plaintext field.
 pub fn make_coinbase_tx(height: u64) -> Transaction {
+    let commitment = [0u8; 64];
+    let leaf_hash  = note_value_leaf(block_reward(height), &commitment);
     Transaction::new(
         [0u8; 32],
         vec![coinbase_nullifier(height)],
-        vec![[0u8; 64]],
+        vec![commitment],
         vec![EncryptedNote {
             kem_ciphertext:  vec![0u8; 1568],
             nonce:           [0u8; 12],
@@ -149,7 +153,7 @@ pub fn make_coinbase_tx(height: u64) -> Transaction {
         }],
         vec![],
         0,
-    ).with_output_values(vec![block_reward(height)])
+    ).with_output_leaf_hashes(vec![leaf_hash])
 }
 
 /// Build a genesis block (height 0, no transactions, prev_hash = [0;32]).
@@ -222,14 +226,17 @@ mod tests {
     #[test]
     fn coinbase_has_correct_reward() {
         let tx = make_coinbase_tx(0);
-        assert_eq!(tx.output_values[0], block_reward(0));
+        let expected = note_value_leaf(block_reward(0), &tx.output_commitments[0]);
+        assert_eq!(tx.output_leaf_hashes[0], expected);
+        assert!(is_coinbase(&tx, 0));
     }
 
     #[test]
     fn coinbase_reward_halves() {
-        let tx_early = make_coinbase_tx(0);
         let tx_after = make_coinbase_tx(HALVING_INTERVAL);
-        assert_eq!(tx_after.output_values[0], tx_early.output_values[0] / 2);
+        assert!(is_coinbase(&tx_after, HALVING_INTERVAL));
+        // Wrong height → wrong expected leaf → fails is_coinbase.
+        assert!(!is_coinbase(&tx_after, 0));
     }
 
     #[test]

@@ -57,6 +57,7 @@ fn make_miner_coinbase_tx(height: u64, seed: &[u8; 32]) -> Transaction {
     let aead_ct = encrypt_note_body(&shared_secret, &note.canonical_encode(), &aad)
         .expect("coinbase note encryption");
 
+    let leaf_hash = asterias_ledger::tree::note_value_leaf(value, &commitment);
     Transaction::new(
         [0u8; 32],
         vec![coinbase_nullifier(height)],
@@ -68,7 +69,7 @@ fn make_miner_coinbase_tx(height: u64, seed: &[u8; 32]) -> Transaction {
         }],
         vec![],
         0,
-    ).with_output_values(vec![value])
+    ).with_output_leaf_hashes(vec![leaf_hash])
 }
 
 /// Maximum blocks returned per GetBlocks response.
