@@ -149,29 +149,27 @@ impl WalletFile {
     /// Select the minimum set of unspent notes covering `needed` base units.
     ///
     /// Returns `(indices, total_value)` or `None` if balance is insufficient.
-    /// At most 2 inputs are selected (prove_transaction handles 1 or 2).
+    /// Uses greedy largest-first selection; caps at 10 inputs.
     pub fn select_inputs(&self, needed: u64) -> Option<(Vec<usize>, u64)> {
-        let candidates: Vec<(usize, u64)> = self.owned.iter()
+        let mut candidates: Vec<(usize, u64)> = self.owned.iter()
             .enumerate()
             .filter(|(_, n)| !n.spent && n.value >= 1)
             .map(|(i, n)| (i, n.value))
             .collect();
 
-        // Single-input: find the smallest note that covers the amount.
-        if let Some(&(i, v)) = candidates.iter()
-            .filter(|&&(_, v)| v >= needed)
-            .min_by_key(|&&(_, v)| v)
-        {
-            return Some((vec![i], v));
-        }
+        // Largest first so we use as few inputs as possible.
+        candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1));
 
-        // Two-input: find the best pair.
-        for a in 0..candidates.len() {
-            for b in (a + 1)..candidates.len() {
-                let total = candidates[a].1 + candidates[b].1;
-                if total >= needed {
-                    return Some((vec![candidates[a].0, candidates[b].0], total));
-                }
+        let mut selected = Vec::new();
+        let mut total: u64 = 0;
+        for (i, v) in &candidates {
+            selected.push(*i);
+            total = total.saturating_add(*v);
+            if total >= needed {
+                return Some((selected, total));
+            }
+            if selected.len() >= 10 {
+                break;
             }
         }
 

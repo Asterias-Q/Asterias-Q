@@ -13,6 +13,18 @@ use clap::{Parser, Subcommand};
 mod wallet;
 use wallet::{WalletFile, load_wallet, save_wallet};
 
+const NAQ_PER_AQ: u64 = 1_000_000_000;
+
+fn fmt_aq(naq: u64) -> String {
+    let whole = naq / NAQ_PER_AQ;
+    let frac  = naq % NAQ_PER_AQ;
+    if frac == 0 {
+        format!("{whole} AQ")
+    } else {
+        format!("{whole}.{frac:09} AQ")
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "asterias-cli", about = "Asterias-Q post-quantum privacy wallet")]
 struct Cli {
@@ -57,13 +69,13 @@ enum Commands {
         /// Wallet file path.
         #[arg(long, default_value = "wallet.bin")]
         wallet: PathBuf,
-        /// Recipient encapsulation key (hex).
+        /// Recipient address (aq:... or hex-encoded key).
         #[arg(long)]
         to: String,
-        /// Amount to send in base units.
+        /// Amount to send in nAQ (1 AQ = 1_000_000_000 nAQ).
         #[arg(long)]
         amount: u64,
-        /// Miner fee in base units.
+        /// Miner fee in nAQ.
         #[arg(long, default_value_t = 1)]
         fee: u64,
         /// Skip ZK proof generation (devnet testing only).
@@ -219,7 +231,7 @@ async fn cmd_balance(node_url: &str, wallet_path: &Path) -> Result<(), Box<dyn s
     let total: u64 = spendable.iter().map(|n| n.value).sum();
     println!("height:    {}", w.synced_height);
     println!("notes:     {}", spendable.len());
-    println!("balance:   {total} base units");
+    println!("balance:   {}", fmt_aq(total));
     Ok(())
 }
 
@@ -360,7 +372,7 @@ async fn cmd_send(
 
     if resp["ok"].as_bool().unwrap_or(false) {
         let hash = resp["hash"].as_str().unwrap_or("?");
-        println!("transaction submitted: {hash}");
+        println!("sent {} (fee: {} nAQ)  tx: {hash}", fmt_aq(amount), fee);
 
         // Mark inputs as spent in local wallet.
         for &i in &inputs_idx {
@@ -390,11 +402,11 @@ async fn cmd_history(node_url: &str, wallet_path: &Path) -> Result<(), Box<dyn s
     let total_in:  u64 = w.owned.iter().map(|n| n.value).sum();
     let total_spent = total_in - spendable;
 
-    println!("height: {}  |  notes: {}  |  balance: {} base units",
-        w.synced_height, w.owned.len(), spendable);
+    println!("height: {}  |  notes: {}  |  balance: {}",
+        w.synced_height, w.owned.len(), fmt_aq(spendable));
     println!();
-    println!("{:<8}  {:<10}  {:<10}  nullifier", "height", "value", "status");
-    println!("{}", "-".repeat(56));
+    println!("{:<8}  {:<20}  {:<10}  nullifier", "height", "value", "status");
+    println!("{}", "-".repeat(66));
 
     // Zip notes with their received heights, sort by leaf_index.
     let mut notes: Vec<(&wallet::StoredNote, u64)> = w.owned.iter()
@@ -405,12 +417,12 @@ async fn cmd_history(node_url: &str, wallet_path: &Path) -> Result<(), Box<dyn s
     for (n, h) in &notes {
         let status = if n.spent { "spent" } else { "unspent" };
         let height = if *h > 0 { h.to_string() } else { "?".into() };
-        println!("{:<8}  {:<10}  {:<10}  {}...",
-            height, n.value, status, hex::encode(&n.nullifier[..8]));
+        println!("{:<8}  {:<20}  {:<10}  {}...",
+            height, fmt_aq(n.value), status, hex::encode(&n.nullifier[..8]));
     }
 
     println!();
     println!("total received: {}  |  spent: {}  |  spendable: {}",
-        total_in, total_spent, spendable);
+        fmt_aq(total_in), fmt_aq(total_spent), fmt_aq(spendable));
     Ok(())
 }

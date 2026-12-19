@@ -51,6 +51,14 @@ pub struct Config {
     /// When omitted, coinbase outputs use a placeholder commitment (devnet default).
     #[arg(long)]
     pub miner_seed: Option<String>,
+
+    /// Reject transactions that have empty proof bytes.
+    ///
+    /// Enable this on production nodes to enforce that every non-coinbase
+    /// transaction carries a valid STARK proof bundle.  Disable (default) on
+    /// devnets to allow `--no-prove` test transactions.
+    #[arg(long, default_value_t = false)]
+    pub require_proofs: bool,
 }
 
 impl Config {

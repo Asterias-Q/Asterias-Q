@@ -53,7 +53,12 @@ async fn main() {
     if miner_seed.is_some() {
         tracing::info!("miner seed configured — coinbase notes will be spendable");
     }
-    let node     = Arc::new(Mutex::new(AsteriasNode::with_chain(chain, cfg.data_dir.clone(), miner_seed)));
+    if cfg.require_proofs {
+        tracing::info!("proof enforcement: ENABLED — empty-proof transactions will be rejected");
+    } else {
+        tracing::info!("proof enforcement: disabled (devnet mode; use --require-proofs to enable)");
+    }
+    let node     = Arc::new(Mutex::new(AsteriasNode::with_chain(chain, cfg.data_dir.clone(), miner_seed, cfg.require_proofs)));
     let peer_map = p2p::new_peer_map();
 
     // Parse seed peers.

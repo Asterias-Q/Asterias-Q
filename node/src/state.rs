@@ -92,22 +92,36 @@ pub struct AsteriasNode {
     pub data_dir:    PathBuf,
     pub miner_seed:  Option<[u8; 32]>,
     pub known_peers: std::collections::HashSet<std::net::SocketAddr>,
+    pub require_proofs: bool,
 }
 
 impl AsteriasNode {
     #[allow(dead_code)]
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
-            chain:       Chain::new(),
-            mempool:     Mempool::new(),
+            chain:          Chain::new(),
+            mempool:        Mempool::new(),
             data_dir,
-            miner_seed:  None,
-            known_peers: Default::default(),
+            miner_seed:     None,
+            known_peers:    Default::default(),
+            require_proofs: false,
         }
     }
 
-    pub fn with_chain(chain: Chain, data_dir: PathBuf, miner_seed: Option<[u8; 32]>) -> Self {
-        Self { chain, mempool: Mempool::new(), data_dir, miner_seed, known_peers: Default::default() }
+    pub fn with_chain(
+        chain:          Chain,
+        data_dir:       PathBuf,
+        miner_seed:     Option<[u8; 32]>,
+        require_proofs: bool,
+    ) -> Self {
+        Self {
+            chain,
+            mempool: Mempool::new().with_require_proofs(require_proofs),
+            data_dir,
+            miner_seed,
+            known_peers: Default::default(),
+            require_proofs,
+        }
     }
 
     /// Insert a transaction into the mempool.  Returns the tx hash on success.
@@ -226,6 +240,7 @@ impl AsteriasNode {
                 let mut new_chain = asterias_consensus::chain::Chain::from_snapshot(snapshot);
                 new_chain.set_verifier(asterias_wallet::chain_verifier::WalletVerifier);
                 self.chain = new_chain;
+                self.mempool = Mempool::new().with_require_proofs(self.require_proofs);
                 vec![Outbound::Reply(Message::GetBlocks {
                     from_height: snap_height,
                 })]

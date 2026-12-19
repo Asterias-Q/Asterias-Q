@@ -35,6 +35,8 @@ pub enum MempoolError {
     AlreadySpent,
     #[error("nullifier conflicts with a pending transaction")]
     ConflictsPending,
+    #[error("transaction has no ZK proof (node requires proofs)")]
+    MissingProof,
 }
 
 // ── Mempool ───────────────────────────────────────────────────────────────────
@@ -43,6 +45,7 @@ pub enum MempoolError {
 pub struct Mempool {
     pending:            Vec<Transaction>,
     pending_nullifiers: HashSet<[u8; 32]>,
+    require_proofs:     bool,
 }
 
 impl Mempool {
@@ -50,7 +53,13 @@ impl Mempool {
         Self {
             pending:            Vec::new(),
             pending_nullifiers: HashSet::new(),
+            require_proofs:     false,
         }
+    }
+
+    pub fn with_require_proofs(mut self, require: bool) -> Self {
+        self.require_proofs = require;
+        self
     }
 
     /// Attempt to add `tx` to the pool.
@@ -60,6 +69,11 @@ impl Mempool {
     pub fn insert(&mut self, tx: Transaction, chain: &Chain) -> Result<(), MempoolError> {
         // 1. Structure
         tx.validate_structure().map_err(|_| MempoolError::InvalidStructure)?;
+
+        // 1b. Proof presence (when enforcement is enabled).
+        if self.require_proofs && tx.proof.is_empty() {
+            return Err(MempoolError::MissingProof);
+        }
 
         // 2. Known Merkle root
         if !chain.is_known_root(&tx.accepted_root) {
