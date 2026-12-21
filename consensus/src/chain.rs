@@ -106,6 +106,14 @@ impl Chain {
         self.difficulty
     }
 
+    /// Override the chain's starting difficulty.
+    ///
+    /// Pass 0 to disable PoW entirely (devnet/instant-mining mode); the chain
+    /// will then skip automatic difficulty adjustment so the difficulty stays at 0.
+    pub fn set_difficulty(&mut self, d: u32) {
+        self.difficulty = d;
+    }
+
     /// Height of the tip block.
     pub fn height(&self) -> u64 {
         self.blocks.last().map(|b| b.header.height).unwrap_or(0)
@@ -200,8 +208,9 @@ impl Chain {
         self.accepted_roots.insert(self.state.root());
 
         // Adjust difficulty at the end of each window.
+        // Skipped when difficulty = 0 (devnet instant-mining mode).
         let new_height = self.height();
-        if is_adjustment_block(new_height) {
+        if self.difficulty > 0 && is_adjustment_block(new_height) {
             let window_start = new_height - ADJUSTMENT_WINDOW;
             let window_end   = new_height;
             if let (Some(bs), Some(be)) = (

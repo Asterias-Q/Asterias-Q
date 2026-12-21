@@ -37,6 +37,8 @@ pub enum MempoolError {
     ConflictsPending,
     #[error("transaction has no ZK proof (node requires proofs)")]
     MissingProof,
+    #[error("fee {fee} below minimum {min_fee}")]
+    FeeTooLow { fee: u64, min_fee: u64 },
 }
 
 // ── Mempool ───────────────────────────────────────────────────────────────────
@@ -46,6 +48,7 @@ pub struct Mempool {
     pending:            Vec<Transaction>,
     pending_nullifiers: HashSet<[u8; 32]>,
     require_proofs:     bool,
+    min_fee:            u64,
 }
 
 impl Mempool {
@@ -54,12 +57,36 @@ impl Mempool {
             pending:            Vec::new(),
             pending_nullifiers: HashSet::new(),
             require_proofs:     false,
+            min_fee:            0,
         }
     }
 
     pub fn with_require_proofs(mut self, require: bool) -> Self {
         self.require_proofs = require;
         self
+    }
+
+    pub fn with_min_fee(mut self, min_fee: u64) -> Self {
+        self.min_fee = min_fee;
+        self
+    }
+
+    /// Minimum fee this mempool enforces.
+    pub fn min_fee(&self) -> u64 {
+        self.min_fee
+    }
+
+    /// Suggested fee for new transactions.
+    ///
+    /// Returns `min_fee` when the pool is empty.  When the pool has pending
+    /// transactions, returns the lowest fee currently in the pool + 1 to ensure
+    /// the new transaction can displace a tail entry.  Never goes below `min_fee`.
+    pub fn suggested_fee(&self) -> u64 {
+        if self.pending.is_empty() {
+            return self.min_fee;
+        }
+        let lowest = self.pending.iter().map(|tx| tx.fee).min().unwrap_or(0);
+        lowest.saturating_add(1).max(self.min_fee)
     }
 
     /// Attempt to add `tx` to the pool.
@@ -73,6 +100,11 @@ impl Mempool {
         // 1b. Proof presence (when enforcement is enabled).
         if self.require_proofs && tx.proof.is_empty() {
             return Err(MempoolError::MissingProof);
+        }
+
+        // 1c. Minimum fee.
+        if tx.fee < self.min_fee {
+            return Err(MempoolError::FeeTooLow { fee: tx.fee, min_fee: self.min_fee });
         }
 
         // 2. Known Merkle root
@@ -296,6 +328,53 @@ mod tests {
         // Only tx_c should remain.
         assert_eq!(pool.len(), 1);
         assert_eq!(pool.pending()[0].nullifiers[0], [0xC1; 32]);
+    }
+
+    #[test]
+    fn min_fee_enforced() {
+        let chain = chain_with_root();
+        let mut pool = Mempool::new().with_min_fee(500);
+        // Fee below min — rejected.
+        let err = pool.insert(make_tx(&chain, [0x01; 32], 100), &chain);
+        assert!(matches!(err, Err(MempoolError::FeeTooLow { fee: 100, min_fee: 500 })));
+        // Fee at min — accepted.
+        pool.insert(make_tx(&chain, [0x02; 32], 500), &chain).unwrap();
+        // Fee above min — accepted.
+        pool.insert(make_tx(&chain, [0x03; 32], 1000), &chain).unwrap();
+        assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn suggested_fee_empty_pool() {
+        let pool = Mempool::new().with_min_fee(1000);
+        assert_eq!(pool.suggested_fee(), 1000);
+    }
+
+    #[test]
+    fn suggested_fee_nonempty_pool() {
+        let chain = chain_with_root();
+        let mut pool = Mempool::new().with_min_fee(100);
+        pool.insert(make_tx(&chain, [0x01; 32], 300), &chain).unwrap();
+        pool.insert(make_tx(&chain, [0x02; 32], 500), &chain).unwrap();
+        // Lowest fee is 300; suggested = 301.
+        assert_eq!(pool.suggested_fee(), 301);
+    }
+
+    #[test]
+    fn suggested_fee_never_below_min() {
+        let chain = chain_with_root();
+        let mut pool = Mempool::new().with_min_fee(1000);
+        pool.insert(make_tx(&chain, [0x01; 32], 1000), &chain).unwrap();
+        // Lowest fee 1000+1 = 1001 > min_fee 1000.
+        assert_eq!(pool.suggested_fee(), 1001);
+    }
+
+    #[test]
+    fn zero_min_fee_allows_all() {
+        let chain = chain_with_root();
+        let mut pool = Mempool::new(); // default min_fee = 0
+        pool.insert(make_tx(&chain, [0x01; 32], 0), &chain).unwrap();
+        assert_eq!(pool.len(), 1);
     }
 
     #[test]

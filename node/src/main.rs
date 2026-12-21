@@ -58,7 +58,7 @@ async fn main() {
     } else {
         tracing::info!("proof enforcement: disabled (devnet mode; use --require-proofs to enable)");
     }
-    let node     = Arc::new(Mutex::new(AsteriasNode::with_chain(chain, cfg.data_dir.clone(), miner_seed, cfg.require_proofs)));
+    let node     = Arc::new(Mutex::new(AsteriasNode::with_chain(chain, cfg.data_dir.clone(), miner_seed, cfg.require_proofs, cfg.difficulty, cfg.min_fee)));
     let peer_map = p2p::new_peer_map();
 
     // Parse seed peers.
@@ -90,6 +90,15 @@ async fn main() {
         let pm_dial   = peer_map.clone();
         tokio::spawn(async move {
             p2p::run_dialer(seed_peers, node_dial, pm_dial).await;
+        });
+    }
+
+    // Periodic peer reconnect: re-dial known peers when connection count drops.
+    {
+        let node_rc = node.clone();
+        let pm_rc   = peer_map.clone();
+        tokio::spawn(async move {
+            p2p::run_reconnect(node_rc, pm_rc, 60, 3).await;
         });
     }
 

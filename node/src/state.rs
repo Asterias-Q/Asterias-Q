@@ -110,14 +110,19 @@ impl AsteriasNode {
     }
 
     pub fn with_chain(
-        chain:          Chain,
+        mut chain:      Chain,
         data_dir:       PathBuf,
         miner_seed:     Option<[u8; 32]>,
         require_proofs: bool,
+        difficulty:     u32,
+        min_fee:        u64,
     ) -> Self {
+        chain.set_difficulty(difficulty);
         Self {
             chain,
-            mempool: Mempool::new().with_require_proofs(require_proofs),
+            mempool: Mempool::new()
+                .with_require_proofs(require_proofs)
+                .with_min_fee(min_fee),
             data_dir,
             miner_seed,
             known_peers: Default::default(),
@@ -241,7 +246,9 @@ impl AsteriasNode {
                 let mut new_chain = asterias_consensus::chain::Chain::from_snapshot(snapshot);
                 new_chain.set_verifier(asterias_wallet::chain_verifier::WalletVerifier);
                 self.chain = new_chain;
-                self.mempool = Mempool::new().with_require_proofs(self.require_proofs);
+                self.mempool = Mempool::new()
+                    .with_require_proofs(self.require_proofs)
+                    .with_min_fee(self.mempool.min_fee());
                 vec![Outbound::Reply(Message::GetBlocks {
                     from_height: snap_height,
                 })]

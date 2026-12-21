@@ -4,12 +4,13 @@
 // postcard-encoded Transaction body and returns JSON.
 //
 // Endpoints:
-//   GET  /                        — node status (height, root, mempool count)
+//   GET  /                        — node status (height, root, mempool count, difficulty)
 //   GET  /block/:height           — block header + tx count
 //   GET  /block/:height/txs       — full transaction list for a block
 //   POST /tx                      — submit a postcard-encoded Transaction
 //   GET  /mempool                 — pending tx hashes
 //   GET  /merkle_proof/:idx       — Merkle authentication path for leaf index
+//   GET  /fee                     — min_fee and suggested_fee for new transactions
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -46,6 +47,7 @@ pub async fn run_rpc(addr: SocketAddr, node: Arc<Mutex<AsteriasNode>>) {
         .route("/leaves", get(get_leaves))
         .route("/txs/since/{height}", get(get_txs_since))
         .route("/faucet", post(faucet))
+        .route("/fee", get(get_fee))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await
@@ -57,11 +59,21 @@ pub async fn run_rpc(addr: SocketAddr, node: Arc<Mutex<AsteriasNode>>) {
 async fn get_status(State(s): State<RpcState>) -> Json<Value> {
     let n = s.node.lock().await;
     Json(json!({
-        "name":    "asterias-node",
-        "version": env!("CARGO_PKG_VERSION"),
-        "height":  n.chain.height(),
-        "root":    hex::encode(n.chain.ledger().root()),
-        "mempool": n.mempool.len(),
+        "name":       "asterias-node",
+        "version":    env!("CARGO_PKG_VERSION"),
+        "height":     n.chain.height(),
+        "root":       hex::encode(n.chain.ledger().root()),
+        "mempool":    n.mempool.len(),
+        "difficulty": n.chain.difficulty(),
+    }))
+}
+
+async fn get_fee(State(s): State<RpcState>) -> Json<Value> {
+    let n = s.node.lock().await;
+    Json(json!({
+        "min_fee":       n.mempool.min_fee(),
+        "suggested_fee": n.mempool.suggested_fee(),
+        "mempool_size":  n.mempool.len(),
     }))
 }
 

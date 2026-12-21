@@ -59,6 +59,13 @@ pub struct Config {
     /// devnets to allow `--no-prove` test transactions.
     #[arg(long, default_value_t = false)]
     pub require_proofs: bool,
+
+    /// Minimum transaction fee (in nAQ) accepted into the mempool.
+    ///
+    /// Transactions with a fee below this threshold are rejected at submission.
+    /// Defaults to 0 (no minimum) for devnet compatibility.
+    #[arg(long, default_value_t = 0)]
+    pub min_fee: u64,
 }
 
 impl Config {

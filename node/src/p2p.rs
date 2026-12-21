@@ -62,6 +62,56 @@ pub async fn run_listener(
     }
 }
 
+/// Periodically reconnect to known peers when the connected peer count is low.
+///
+/// Runs every `interval_secs` seconds.  If the peer_map has fewer than
+/// `target_peers` entries, iterates `known_peers` from the node and dials
+/// any that are not already connected.  This keeps the node connected after
+/// transient disconnects without flooding the network.
+pub async fn run_reconnect(
+    node: Arc<Mutex<AsteriasNode>>,
+    peer_map: PeerMap,
+    interval_secs: u64,
+    target_peers: usize,
+) {
+    let interval = tokio::time::Duration::from_secs(interval_secs);
+    loop {
+        tokio::time::sleep(interval).await;
+
+        let connected = peer_map.lock().await.len();
+        if connected >= target_peers {
+            continue;
+        }
+
+        let candidates: Vec<SocketAddr> = {
+            let n = node.lock().await;
+            n.known_peers.iter().cloned().collect()
+        };
+
+        let pm_snap: std::collections::HashSet<PeerId> = {
+            peer_map.lock().await.keys().cloned().collect()
+        };
+
+        for addr in candidates {
+            let pid = peer_id_from_addr(&addr);
+            if pm_snap.contains(&pid) {
+                continue;
+            }
+            let node_c = node.clone();
+            let pm_c   = peer_map.clone();
+            tokio::spawn(async move {
+                match transport::connect(addr).await {
+                    Ok((r, w)) => {
+                        let pid2 = peer_id_from_addr(&addr);
+                        run_peer(r, w, pid2, Some(addr), node_c, pm_c).await;
+                    }
+                    Err(e) => tracing::debug!("reconnect dial {addr}: {e}"),
+                }
+            });
+        }
+    }
+}
+
 /// Dial each seed peer and spawn a connection handler.
 pub async fn run_dialer(
     peers: Vec<SocketAddr>,
