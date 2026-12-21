@@ -18,7 +18,7 @@ use asterias_crypto::{
 };
 
 use asterias_ledger::{
-    note::Note,
+    note::{self, Note},
     transaction::Transaction,
 };
 
@@ -77,6 +77,14 @@ pub fn scan_transaction(
 
         let note_spend_key = encrypt::derive_note_spend_key(&shared_secret, &note.rho);
 
+        // Verify the owner_commitment matches the KEM-derived spend key.
+        // A malformed or malicious note would pass commitment-hash checks but
+        // fail here, making it unspendable (ownership proof would reject it).
+        let expected_oc = note::owner_commitment(&note_spend_key, &note.rho);
+        if expected_oc != note.owner_commitment {
+            continue;
+        }
+
         found.push(ScannedNote {
             note,
             output_index: i,
@@ -99,32 +107,42 @@ fn build_aad(commitment: &[u8; 64], ek_bytes: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use asterias_crypto::{
-        encrypt::encrypt_for_recipient,
+        encrypt::{encapsulate_for_note, derive_note_spend_key, encrypt_note_body,
+                  encrypt_for_recipient},
         kem::{self, generate_keypair, Ek},
     };
     use asterias_ledger::{
         note::{self, Note},
         transaction::{EncryptedNote as LedgerEncNote, Transaction},
-        tree::NodeHash,
     };
 
-    fn make_note(value: u64) -> Note {
-        Note::new(
-            value,
-            note::owner_commitment(&[0x42u8; 32], &[0x11u8; 32]),
-            [0x11u8; 32],
-            [0x22u8; 32],
-        )
+    // Build a correctly-formed note (oc derived from KEM) + its encryption.
+    fn make_scannable_note(ek: &Ek, value: u64, rho: [u8; 32]) -> (Note, LedgerEncNote) {
+        let ek_b = kem::ek_to_bytes(ek);
+        let (kem_ct, shared_secret) = encapsulate_for_note(ek);
+        let note_spend_key = derive_note_spend_key(&shared_secret, &rho);
+        let oc   = note::owner_commitment(&note_spend_key, &rho);
+        let note = Note::new(value, oc, rho, [0x22u8; 32]);
+        let commitment = note.commitment().0;
+        let mut aad = Vec::with_capacity(64 + ek_b.len());
+        aad.extend_from_slice(&commitment);
+        aad.extend_from_slice(&ek_b);
+        let aead_ct = encrypt_note_body(&shared_secret, &note.canonical_encode(), &aad).unwrap();
+        let enc = LedgerEncNote {
+            kem_ciphertext:  kem_ct,
+            nonce:           [0u8; 12],
+            aead_ciphertext: aead_ct,
+        };
+        (note, enc)
     }
 
+    // Encrypt a pre-built note (oc may not match KEM — used for negative tests only).
     fn encrypt_note_for(ek: &Ek, note: &Note, commitment: &[u8; 64]) -> LedgerEncNote {
         let ek_b = kem::ek_to_bytes(ek);
         let mut aad = Vec::with_capacity(64 + ek_b.len());
         aad.extend_from_slice(commitment);
         aad.extend_from_slice(&ek_b);
-
-        let plaintext = note.canonical_encode();
-        let enc = encrypt_for_recipient(ek, &plaintext, &aad).unwrap();
+        let enc = encrypt_for_recipient(ek, &note.canonical_encode(), &aad).unwrap();
         LedgerEncNote {
             kem_ciphertext:  enc.kem_ciphertext,
             nonce:           [0u8; 12],
@@ -132,24 +150,14 @@ mod tests {
         }
     }
 
-    fn make_tx_with_note(ek: &Ek, note: &Note) -> Transaction {
-        let commitment: [u8; 64] = note.commitment().0;
-        let enc = encrypt_note_for(ek, note, &commitment);
-        Transaction::new(
-            [0u8; 32],
-            vec![[0xDEu8; 32]],
-            vec![commitment],
-            vec![enc],
-            vec![],
-            0,
-        )
-    }
-
     #[test]
     fn owner_discovers_own_note() {
         let (dk, ek) = generate_keypair(&[0xAA_u8; 32]);
-        let note = make_note(1_000_000);
-        let tx = make_tx_with_note(&ek, &note);
+        let (note, enc) = make_scannable_note(&ek, 1_000_000, [0x11u8; 32]);
+        let commitment = note.commitment().0;
+        let tx = Transaction::new(
+            [0u8; 32], vec![[0xDEu8; 32]], vec![commitment], vec![enc], vec![], 0,
+        );
         let found = scan_transaction(&dk, &ek, &tx);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].note.value, 1_000_000);
@@ -159,12 +167,14 @@ mod tests {
     #[test]
     fn wrong_key_finds_nothing() {
         // Alice's note encrypted to ek_alice; Bob's dk cannot decrypt it.
+        // Fails at AEAD decryption before the oc check — note oc correctness irrelevant.
         let (_, ek_alice) = generate_keypair(&[0xAA_u8; 32]);
         let (dk_bob, _)   = generate_keypair(&[0xBB_u8; 32]);
-        let note = make_note(500);
-        let tx = make_tx_with_note(&ek_alice, &note);
-        // Bob scans using Alice's ek (same AAD as the sender used), but his
-        // dk decapsulates to the wrong shared secret → AEAD failure.
+        let (note, enc) = make_scannable_note(&ek_alice, 500, [0x11u8; 32]);
+        let commitment = note.commitment().0;
+        let tx = Transaction::new(
+            [0u8; 32], vec![[0xDEu8; 32]], vec![commitment], vec![enc], vec![], 0,
+        );
         let found = scan_transaction(&dk_bob, &ek_alice, &tx);
         assert!(found.is_empty());
     }
@@ -174,14 +184,10 @@ mod tests {
         let (dk_alice, ek_alice) = generate_keypair(&[0xAA_u8; 32]);
         let (_, ek_bob)          = generate_keypair(&[0xBB_u8; 32]);
 
-        let note_alice = make_note(100);
-        let note_bob   = Note::new(200, [0x01u8; 32], [0x03u8; 32], [0x04u8; 32]);
-
+        let (note_alice, enc_alice) = make_scannable_note(&ek_alice, 100, [0x01u8; 32]);
+        let (note_bob,   enc_bob)   = make_scannable_note(&ek_bob,   200, [0x03u8; 32]);
         let commit_alice: [u8; 64] = note_alice.commitment().0;
         let commit_bob:   [u8; 64] = note_bob.commitment().0;
-
-        let enc_alice = encrypt_note_for(&ek_alice, &note_alice, &commit_alice);
-        let enc_bob   = encrypt_note_for(&ek_bob,   &note_bob,   &commit_bob);
 
         let tx = Transaction::new(
             [0u8; 32],
@@ -201,7 +207,7 @@ mod tests {
     #[test]
     fn tampered_commitment_not_returned() {
         let (dk, ek) = generate_keypair(&[0xAA_u8; 32]);
-        let note = make_note(999);
+        let (note, _) = make_scannable_note(&ek, 999, [0x11u8; 32]);
         let real_commitment: [u8; 64] = note.commitment().0;
         let enc = encrypt_note_for(&ek, &note, &real_commitment);
 
