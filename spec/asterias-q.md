@@ -1,7 +1,7 @@
 # Asterias-Q — Post-Quantum Privacy Cryptocurrency
 
-**Status:** Research and engineering specification, v0.2. Not a production protocol or audited implementation.
-**Updated:** 2026-12-04
+**Status:** Research and engineering specification, v0.3. Not a production protocol or audited implementation.
+**Updated:** 2026-12-20
 
 ## 1. Mission
 
@@ -39,34 +39,60 @@ Use a shielded note-based UTXO ledger with a global Merkle commitment tree, dete
 
 ### Key derivation hierarchy
 
-All keys derive from a 32-byte master seed via domain-separated SHAKE256. This is a candidate structure; derivation paths, encoding and sub-key sizes are not finalized.
+All wallet-level keys derive from a 32-byte master seed via domain-separated SHAKE256. The nullifier key is **per-note** (derived from the KEM shared secret), not a wallet-level key.
 
-| Key | Derivation (candidate) | Purpose |
+| Key | Derivation | Purpose |
 |---|---|---|
-| `spend_key` (sk) | SHAKE256(seed \|\| "asterias-q:spend") | Authorizes spending inside ZK proof; never transmitted |
-| `nullifier_key` (nk) | SHAKE256(seed \|\| "asterias-q:nullifier") | Derives nullifiers; separable from spend authority |
-| `viewing_key` (vk) | SHAKE256(seed \|\| "asterias-q:viewing") | Scans for incoming notes without spend capability |
-| `kem_seed` (ks) | SHAKE256(seed \|\| "asterias-q:kem") | Deterministically generates ML-KEM-1024 keypair for note receipt |
+| `spend_key` (sk) | `SHAKE256("asterias-q:spend" \|\| seed)[0..32]` | Wallet master spend key; used only in test/legacy contexts |
+| `nullifier_key` (nk, legacy) | `SHAKE256("asterias-q:nullifier" \|\| seed)[0..32]` | Retained for key-separation; replaced by per-note nk below |
+| `viewing_key` (vk) | `SHAKE256("asterias-q:viewing" \|\| seed)[0..32]` | Scans for incoming notes without spend capability (future) |
+| `kem_seed` (ks) | `SHAKE256("asterias-q:kem" \|\| seed)[0..32]` | Deterministically generates the ML-KEM-1024 keypair |
+| `note_spend_key` (nsk) | `SHAKE256("asterias-q:note-spend-key:v0" \|\| K \|\| rho)[0..32]` | **Per-note.** K = KEM shared secret from sender encapsulation. Authorizes spending and derives nk. |
+| `nullifier_key` (nk, per-note) | `Poseidon2BabyBear-16(nsk_bb \|\| D_NK_bb)[0..8]` as 8×u32-LE | **Per-note.** Derived from note_spend_key via Poseidon2; used in nullifier and spend proof. |
 
-Separation of `nullifier_key` from `spend_key` enables node-assisted nullifier derivation without full spend authority. `viewing_key` grants incoming-only visibility by default; specify whether outgoing visibility requires a separate sub-key. Define HD path for multi-account wallets, address format, and BIP-39-compatible seed backup. `kem_seed` must be re-randomized per address if address reuse is to be discouraged.
+`D_NK = "asterias-q:nk-domain\x00×12"` (32 bytes, all bytes < 128 so each 4-byte LE chunk is a valid BabyBear element).
 
-Do not assume a standardized primitive automatically provides the desired concrete security level for every use. Assess hash output lengths, collision resistance under quantum algorithms, entropy, proof soundness, Fiat–Shamir in the quantum random oracle model, recursion composition and implementation side channels. A 512-bit commitment digest and 256-bit spend secrets are initial candidates, not finalized parameters. Any PQ hybrid must use a reviewed robust combiner and genuinely independent assumptions; do not invent a second cryptosystem.
+The nk-sk linkage property: `OwnershipAir` proves both `Poseidon2(nsk || rho) = oc` and `Poseidon2(nsk || D_NK) = nk_bb` in a single combined proof, ensuring the nk used in the nullifier commitment derives from the same key as the owner commitment. Without this linkage a malicious prover could supply a fake nk, generate a fake nullifier, and leave the real note re-spendable (double-spend).
+
+Do not assume a standardized primitive automatically provides the desired concrete security level for every use. Any PQ hybrid must use a reviewed robust combiner and genuinely independent assumptions.
 
 ## 4. Shielded transaction model
 
-Conceptual note fields (not a wire specification):
+Concrete note fields (implemented wire format, `canonical_encode` byte order):
 
 ```text
-Note = { value, owner_commitment, rho, randomness, version }
-C    = H(domain || canonical_encode(Note))
-N    = PRF(nullifier_key, unique_note_identity)
+Note = { version: u8, value: u64-LE, owner_commitment: [u8;32], rho: [u8;32], randomness: [u8;32] }
+C    = Poseidon2BabyBear-16( domain_elems || note_elems )[0..8]  // 64-byte commitment
+L    = Poseidon2BabyBear-16( [v0, v1, v2, v3, 0,0,0,0, cmt_e[0..8]] )[0..8]  // value-binding leaf
+N    = SHAKE256("asterias-q:nullifier" || nk || L)[0..32]        // nullifier
 
-// rho:                  freshly sampled 256-bit random value at note creation time
-// owner_commitment:     H("asterias-q:owner" || spend_key || rho)
-//                       binds ownership to a specific note without revealing spend_key
-// unique_note_identity: C  (the commitment uniquely identifies each note by construction,
-//                       since rho is random and all fields are domain-separated)
-// value:                unsigned 64-bit integer; unit is the base coin denomination
+// rho:               freshly sampled 256-bit random per note; binds note_spend_key to this note
+// owner_commitment:  Poseidon2(nsk_bb || rho_bb)[0..8] as bytes, where nsk = note_spend_key
+// value:             u64, encoded as four 16-bit limbs v0..v3 (bits 0-15, 16-31, 32-47, 48-63)
+// cmt_e:             first 32 bytes of the note commitment C
+// nk:                per-note nullifier key = Poseidon2(nsk_bb || D_NK_bb)[0..8]
+// L:                 value-binding leaf — binds value and commitment into a single Merkle leaf
+```
+
+**Two-step note encryption (sender protocol):**
+```
+1. (kem_ct, K) = ML-KEM-1024.Encapsulate(recipient_ek)
+2. nsk          = SHAKE256("asterias-q:note-spend-key:v0" || K || rho)[0..32]
+3. oc           = Poseidon2(nsk_bb || rho_bb)[0..8]       // owner_commitment
+4. note         = Note { value, oc, rho, randomness }     // commitment C now determined
+5. aad          = C || ek_bytes                           // binds ciphertext to note + recipient
+6. aead_ct      = AES-256-GCM(key=K, nonce=0, msg=canonical_encode(note), aad=aad)
+7. EncryptedNote = { kem_ct, nonce=0, aead_ct }
+```
+
+**Recipient scanning:**
+```
+1. (pt, K) = ML-KEM-1024.Decapsulate(dk, kem_ct)   // fails → skip
+2. note    = Note::from_bytes(AES-256-GCM.Decrypt(K, nonce=0, aead_ct, aad))  // tag fail → skip
+3. check   note.commitment() == published_commitment  // wrong note → skip
+4. nsk     = SHAKE256("asterias-q:note-spend-key:v0" || K || rho)[0..32]
+5. check   Poseidon2(nsk_bb || rho_bb)[0..8] == note.owner_commitment  // bad sender → skip
+6. accept  ScannedNote { note, nsk }
 ```
 
 The proof must bind the ownership and nullifier keys to the committed note so the same note cannot produce multiple valid nullifiers. Specify uniqueness, domain separation, canonical serialization, range checks and collision handling. Prove that:
@@ -187,7 +213,129 @@ Deliver a Rust workspace and local CLI demonstrating note creation, encrypted re
 - Monero research and source: https://github.com/monero-project/monero
 - Investigate TzEL, Qnero, FCMP++, Jamtis and LaBRADOR using current primary publications and code. Do not treat previously discussed proof-size figures as directly comparable or validated benchmarks.
 
-## 12. Instructions for every agent
+## 12. Protocol implementation reference (v0.3)
+
+This section documents the concrete implemented protocol as of 2026-12-20. It supersedes any conflicting candidate descriptions in §§3–11.
+
+### Cryptographic primitives (implemented)
+
+| Primitive | Instantiation |
+|---|---|
+| Field | BabyBear, p = 2³¹ − 2²⁷ + 1 = 0x78000001 |
+| Hash / permutation | Poseidon2 over BabyBear-16 (width 16) |
+| Proof system | Plonky3 FRI-based univariate STARK |
+| KEM | ML-KEM-1024 (FIPS 203) |
+| AEAD | AES-256-GCM, nonce = 0 (safe: fresh KEM key per note) |
+| XOF | SHAKE256 |
+| FRI PoW | 16-bit leading zeros (~65 k hash grinds per proof) |
+
+**BabyBear encoding of byte arrays:** `bb(b[0..32])[i] = u32::from_le_bytes(b[4i..4i+4])` as a BabyBear element. Valid when every 4-byte LE chunk < p; ensured by design for all keys and domain constants.
+
+---
+
+### SpendAir — membership + nullifier + value + nk linkage
+
+Proves: leaf ∈ tree(root), nullifier = PRF(nk, leaf), leaf = value-binding formula.
+
+**Public values (28 BabyBear elements):**
+
+| pv index | Meaning |
+|---|---|
+| pv[0..8] | `root` — accepted Merkle tree root (8 × BabyBear) |
+| pv[8..16] | `nullifier` — `SHAKE256("asterias-q:nullifier" \|\| nk \|\| leaf)[0..32]` as 8 elements |
+| pv[16..20] | `value` — four 16-bit limbs (bits 0-15, 16-31, 32-47, 48-63) |
+| pv[20..28] | `nk_bb` — per-note nullifier key as 8 BabyBear elements |
+
+**Value-binding leaf formula:**
+```
+leaf = Poseidon2BabyBear-16( [v0, v1, v2, v3, 0, 0, 0, 0, cmt_e[0..8]] )[0..8]
+```
+where `cmt_e = note_commitment[0..32]` as 8 BabyBear elements. This binds the note value to the Merkle leaf so a spend proof cryptographically attests to the input value.
+
+---
+
+### CombinedOwnershipAir — owner commitment + nk linkage
+
+Proves: `Poseidon2(nsk || rho) = oc` AND `Poseidon2(nsk || D_NK) = nk_bb`, with a cross-constraint enforcing the same `nsk` in both sub-proofs.
+
+**Layout:** Double-width trace (2 × PERM_COLS = 596 columns). Left half = Poseidon2(sk||rho)→oc. Right half = Poseidon2(sk||D_NK)→nk_bb.
+
+**Public values (16 BabyBear elements):**
+
+| pv index | Meaning |
+|---|---|
+| pv[0..8] | `oc` — owner commitment (output of left Poseidon2) |
+| pv[8..16] | `nk_bb` — per-note nullifier key (output of right Poseidon2) |
+
+**Cross-constraint:** `left.inputs[0..8] == right.inputs[0..8]` (same nsk in both halves).  
+**Domain constraint:** `right.inputs[8..16] == D_NK_bb`.
+
+---
+
+### ConservationAir — output value sum
+
+Proves: `Σ(output_values) = expected_sum` without revealing individual output amounts.
+
+Called as `prove_conservation(output_values, [], expected_sum)` where `expected_sum = Σ(input_values) − fee`. All notes appear as `is_input=1` rows; the sum equals the fee public value.
+
+**Public values (4 BabyBear elements):** 16-bit limbs of `expected_sum` (fee parameter in the AIR).
+
+**Range proof:** Each note value is bit-decomposed into 64 binary witness columns (4 limbs × 16 bits). Constraints 2–3 enforce every limb ∈ [0, 2¹⁶) unconditionally on all rows, bounding all values to [0, 2⁶⁴). No separate range proof circuit is needed.
+
+---
+
+### TransactionProof bundle (wire format)
+
+Serialized with `postcard` and stored in `Transaction.proof`.
+
+```rust
+pub struct TransactionProof {
+    pub spend_proofs:            Vec<AsteriasProof>,   // one per input
+    pub spend_tree_depth:        usize,
+    pub ownership_proofs:        Vec<AsteriasProof>,   // one per input
+    pub input_owner_commitments: Vec<[u8; 32]>,        // oc for each input
+    pub input_values:            Vec<u64>,             // cryptographically attested
+    pub conservation_proof:      AsteriasProof,        // one for all outputs
+    pub nk_bbs:                  Vec<[u8; 32]>,        // one per input; links spend ↔ ownership
+}
+```
+
+**Chain verifier checks:**
+1. Proof count consistency: `spend_proofs`, `ownership_proofs`, `nk_bbs`, `input_owner_commitments`, `input_values` all have length `n = tx.nullifiers.len()`.
+2. For each input `i`: `verify_spend(spend_proofs[i], tx.accepted_root, tx.nullifiers[i], spend_tree_depth, input_values[i], nk_bbs[i])`.
+3. For each input `i`: `verify_ownership_nk_public(ownership_proofs[i], input_owner_commitments[i], nk_bbs[i])`.
+4. `verify_conservation(conservation_proof, Σ(input_values) − tx.fee)`.
+
+The `nk_bbs[i]` field closes the nk-sk linkage gap: it appears as a public value in both the spend proof (attesting the nk used to derive the nullifier) and the ownership proof (attesting the nk derived from the note_spend_key). The chain verifier confirms they match.
+
+---
+
+### On-chain transaction fields
+
+```
+Transaction {
+    accepted_root:       [u8; 32]       // Merkle root at time of spend
+    nullifiers:          Vec<[u8; 32]>  // one per input; prevents double-spend
+    output_commitments:  Vec<[u8; 64]>  // note commitments; inserted into tree
+    output_leaf_hashes:  Vec<[u8; 32]>  // value-binding leaf per output
+    encrypted_notes:     Vec<EncryptedNote> { kem_ciphertext, nonce, aead_ciphertext }
+    proof:               Vec<u8>        // postcard-encoded TransactionProof
+    fee:                 u64            // in nAQ (1 AQ = 10⁹ nAQ)
+}
+```
+
+Output amounts are **not on-chain in cleartext**. Recipients learn their note value by decrypting `encrypted_notes`. The `output_leaf_hashes` let the node insert UTXOs into the Merkle tree correctly without knowing individual amounts. Conservation is proved by the `conservation_proof`.
+
+---
+
+### Testnet (active)
+
+- Node: `162.243.71.207`, P2P `:7000`, RPC `:8080`
+- Block time: ~5 s, difficulty 0 (PoW not yet enforced)
+- Block reward: 50 AQ, halving every 210,000 blocks
+- Proof enforcement: `--require-proofs` (all non-coinbase transactions must carry a valid `TransactionProof`)
+
+## 13. Instructions for every agent
 
 Read this document first. State your assigned scope, dependencies, design assumptions and acceptance criteria. Produce concrete code, tests or research evidence rather than unsupported promises. Record decisions and unresolved issues in `spec/`. Report exact commands, files changed, test outcomes, benchmark hardware and limitations. Distinguish targets from measured results. Do not introduce trusted setup, ECC dependencies or centralized custody without flagging a conflict with requirements. Escalate security uncertainty rather than weakening checks to achieve performance targets.
 
