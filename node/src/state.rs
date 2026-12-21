@@ -307,16 +307,25 @@ impl AsteriasNode {
 
             // ── Transaction gossip ───────────────────────────────────────────
             Message::TxAnnounce { tx_hash: h } => {
-                vec![Outbound::Reply(Message::TxRequest { tx_hash: h })]
+                // Only request if we don't already have it.
+                if self.mempool.get_by_hash(&h).is_none() {
+                    vec![Outbound::Reply(Message::TxRequest { tx_hash: h })]
+                } else {
+                    vec![]
+                }
             }
 
-            Message::TxRequest { .. } => {
-                vec![Outbound::Reply(Message::TxResponse { tx: None })]
+            Message::TxRequest { tx_hash: h } => {
+                let tx = self.mempool.get_by_hash(&h).cloned();
+                vec![Outbound::Reply(Message::TxResponse { tx })]
             }
 
             Message::TxResponse { tx: Some(tx) } => {
-                let _ = self.submit_tx(tx);
-                vec![]
+                let hash = tx_hash(&tx);
+                match self.submit_tx(tx) {
+                    Ok(_) => vec![Outbound::Broadcast(Message::TxAnnounce { tx_hash: hash })],
+                    Err(_) => vec![],
+                }
             }
 
             Message::TxResponse { tx: None } => vec![],

@@ -27,16 +27,20 @@ use tokio::sync::Mutex;
 
 use asterias_consensus::block::tx_hash;
 use asterias_ledger::transaction::Transaction;
+use asterias_network::message::Message;
 
+use crate::p2p::PeerMap;
+use crate::p2p::broadcast;
 use crate::state::AsteriasNode;
 
 #[derive(Clone)]
 pub struct RpcState {
-    pub node: Arc<Mutex<AsteriasNode>>,
+    pub node:     Arc<Mutex<AsteriasNode>>,
+    pub peer_map: PeerMap,
 }
 
-pub async fn run_rpc(addr: SocketAddr, node: Arc<Mutex<AsteriasNode>>) {
-    let state = RpcState { node };
+pub async fn run_rpc(addr: SocketAddr, node: Arc<Mutex<AsteriasNode>>, peer_map: PeerMap) {
+    let state = RpcState { node, peer_map };
     let app = Router::new()
         .route("/", get(get_status))
         .route("/block/{height}", get(get_block))
@@ -112,10 +116,16 @@ async fn submit_tx(State(s): State<RpcState>, body: Bytes) -> Json<Value> {
     match postcard::from_bytes::<Transaction>(&body) {
         Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
         Ok(tx) => {
-            let mut n = s.node.lock().await;
-            match n.submit_tx(tx) {
-                Ok(hash) => Json(json!({ "ok": true, "hash": hex::encode(hash) })),
-                Err(e)   => Json(json!({ "ok": false, "error": e.to_string() })),
+            let result = {
+                let mut n = s.node.lock().await;
+                n.submit_tx(tx)
+            };
+            match result {
+                Ok(hash) => {
+                    broadcast(&s.peer_map, Message::TxAnnounce { tx_hash: hash }).await;
+                    Json(json!({ "ok": true, "hash": hex::encode(hash) }))
+                }
+                Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
             }
         }
     }
@@ -213,10 +223,16 @@ async fn faucet(State(s): State<RpcState>, Json(body): Json<serde_json::Value>) 
         0,
     );
 
-    let mut n = s.node.lock().await;
-    match n.submit_tx(tx) {
-        Ok(hash) => Json(json!({ "ok": true, "hash": hex::encode(hash) })),
-        Err(e)   => Json(json!({ "ok": false, "error": e.to_string() })),
+    let result = {
+        let mut n = s.node.lock().await;
+        n.submit_tx(tx)
+    };
+    match result {
+        Ok(hash) => {
+            broadcast(&s.peer_map, Message::TxAnnounce { tx_hash: hash }).await;
+            Json(json!({ "ok": true, "hash": hex::encode(hash) }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
     }
 }
 

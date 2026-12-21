@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use asterias_crypto::nullifier::Nullifier;
 use asterias_ledger::transaction::Transaction;
 
-use crate::block::Block;
+use crate::block::{Block, tx_hash};
 use crate::chain::Chain;
 
 // ── Error ─────────────────────────────────────────────────────────────────────
@@ -165,6 +165,11 @@ impl Mempool {
         let mut sorted: Vec<&Transaction> = self.pending.iter().collect();
         sorted.sort_by_key(|tx| Reverse(tx.fee));
         sorted.into_iter().take(max_count).cloned().collect()
+    }
+
+    /// Look up a pending transaction by its hash.
+    pub fn get_by_hash(&self, hash: &[u8; 32]) -> Option<&Transaction> {
+        self.pending.iter().find(|tx| tx_hash(tx) == *hash)
     }
 
     pub fn len(&self)      -> usize { self.pending.len() }

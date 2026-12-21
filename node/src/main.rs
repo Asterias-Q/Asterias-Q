@@ -103,9 +103,10 @@ async fn main() {
     }
 
     let node_rpc = node.clone();
+    let pm_rpc   = peer_map.clone();
     let rpc_addr = cfg.rpc;
     tokio::spawn(async move {
-        rpc::run_rpc(rpc_addr, node_rpc).await;
+        rpc::run_rpc(rpc_addr, node_rpc, pm_rpc).await;
     });
 
     let node_mine  = node.clone();
