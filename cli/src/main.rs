@@ -97,6 +97,12 @@ enum Commands {
         #[arg(long, default_value = "wallet.bin")]
         wallet: PathBuf,
     },
+    /// Clear synced chain state (keeps seed). Use after a testnet wipe.
+    Reset {
+        /// Wallet file path.
+        #[arg(long, default_value = "wallet.bin")]
+        wallet: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -118,6 +124,7 @@ async fn run(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Address { wallet } => cmd_address(&wallet),
         Commands::History { node, wallet } => cmd_history(&node, &wallet).await,
+        Commands::Reset { wallet } => cmd_reset(&wallet),
     }
 }
 
@@ -390,6 +397,20 @@ async fn cmd_send(
         return Err(format!("node rejected transaction: {err}").into());
     }
 
+    Ok(())
+}
+
+// ── reset ─────────────────────────────────────────────────────────────────────
+
+fn cmd_reset(wallet_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut w = load_wallet(wallet_path)?;
+    let notes_cleared = w.owned.len();
+    w.synced_height    = 0;
+    w.leaf_hashes      = Vec::new();
+    w.owned            = Vec::new();
+    w.received_heights = Vec::new();
+    save_wallet(wallet_path, &w)?;
+    println!("reset {}: cleared {notes_cleared} notes, synced_height → 0", wallet_path.display());
     Ok(())
 }
 
